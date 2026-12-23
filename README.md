@@ -26,10 +26,12 @@ on `ignition` from `NVIDIA/hyperflare-inference`.
 Unlike Blackwell (`SM103`/`SM120`/`SM121`), Ampere and Ada do not support
 Blackwell block-scaled FP4/MXFP8 (`tcgen05` / `b12x`) kernels. Recipes in this
 repository target SM80/SM86/SM89 directly with FlashInfer FA2 attention and
-sampling, Triton, cuBLAS/cuBLASLt (BF16/FP16/INT8 on SM80/SM86; plus native
-FP8 E4M3/E5M2 on SM89), CUTLASS/CuTe DSL, and custom CUDA C++ extensions in
-`csrc/`. Exported cores conform to the Helios `ModelContract` and are served by
-the native `flare` binary with zero Python at runtime.
+sampling, Humming (`humming-kernels` JIT-compiled dense and MoE quantized GEMMs
+for W4A16/W8A16/W8A8/W4A8/FP8/MXFP/NVFP4), Triton, cuBLAS/cuBLASLt
+(BF16/FP16/INT8 on SM80/SM86; plus native FP8 E4M3/E5M2 on SM89), CUTLASS/CuTe
+DSL, and custom CUDA C++ extensions in `csrc/`. Exported cores conform to the
+Helios `ModelContract` and are served by the native `flare` binary with zero
+Python at runtime.
 
 ## Repository layout
 
@@ -51,8 +53,8 @@ the native `flare` binary with zero Python at runtime.
 ## Usage
 
 Install dependencies (including `ignition[prepare]`, `flare-heliopause`,
-PyTorch CUDA 13.2, Triton, FlashInfer, CUTLASS DSL, `cuda-python`, `ninja`,
-and `einops`):
+`humming-kernels[cu13]`, PyTorch CUDA 13.2, Triton, FlashInfer, CUTLASS DSL,
+`cuda-python`, `ninja`, and `einops`):
 
 ```sh
 uv sync --extra test

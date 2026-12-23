@@ -35,9 +35,10 @@ architectural invariants.
    shared—never rely on per-model native traits, model-identity dispatch, or
    hidden allowlists.
 4. **Direct Ampere/Ada NVIDIA coupling.** Target NVIDIA Ampere (`SM80`, `SM86`)
-   and Ada Lovelace (`SM89`) directly via FlashInfer FA2, Triton,
-   cuBLAS/cuBLASLt, CUTLASS/CuTe DSL, and custom CUDA C++ extensions. Reject
-   interchangeable backends or non-NVIDIA device portability layers.
+   and Ada Lovelace (`SM89`) directly via FlashInfer FA2, Humming
+   (`humming-kernels`), Triton, cuBLAS/cuBLASLt, CUTLASS/CuTe DSL, and custom
+   CUDA C++ extensions. Reject interchangeable backends or non-NVIDIA device
+   portability layers.
 5. **Finish preparation before capture.** Constructors declare operations; tune
    complete shape catalogs before capture; size scratch from tuned plans,
    refresh bindings, compile complete forwards, and warm every variant before

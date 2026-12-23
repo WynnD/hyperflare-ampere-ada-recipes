@@ -11,6 +11,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "ignition[prepare]",
+    "humming-kernels[cu13]>=0.1.21,<1",
     "einops>=0.8,<1",
     "ninja>=1.11,<2",
 ]

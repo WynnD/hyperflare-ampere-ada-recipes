@@ -27,8 +27,8 @@ comments, plans, and reports. Track unresolved recipe and component work in
 
 - **Standalone repository:** Depend on `ignition[prepare]` from
   `NVIDIA/hyperflare-inference` and standard Ampere/Ada libraries (PyTorch,
-  Triton, FlashInfer, CUTLASS/CuTe DSL, `cuda-python`, `ninja`, `einops`). Do
-  not depend on or import `hyperflare_recipes` from
+  Triton, FlashInfer, `humming-kernels`, CUTLASS/CuTe DSL, `cuda-python`,
+  `ninja`, `einops`). Do not depend on or import `hyperflare_recipes` from
   `local-inference-lab/hyperflare-recipes`.
 - **Target architectures:** Target NVIDIA Ampere (`SM80`, `SM86`) and Ada
   Lovelace (`SM89`) directly. Do not add interchangeable backend abstractions
