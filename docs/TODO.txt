@@ -1,0 +1,3 @@
+- Add reusable SM80/SM86/SM89 FlashInfer FA2 paged/ragged attention and KV-cache components in `hyperflare_ampere_ada_recipes/components/`.
+- Add reusable Ampere (BF16/FP16/W4A16/W8A16) and Ada (FP8 E4M3/E5M2) linear and MoE components.
+- Add initial Ampere and Ada model recipes with GPU export and live `flare run` qualification.

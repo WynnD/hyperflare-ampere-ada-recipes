@@ -1,0 +1,19 @@
+name: Python CPU tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Python and dependencies
+        run: uv sync --extra test
+      - name: Run offline CPU tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: .venv/bin/python -m pytest tests/ -q
