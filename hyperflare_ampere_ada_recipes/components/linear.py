@@ -26,6 +26,8 @@ from typing import Any
 
 import torch
 
+from ignition.preparation.rebuild_manifest import weight_container
+
 from .capabilities import require_ampere_or_ada, sm_version, supports_native_fp8
 
 _DENSE_DTYPES = (torch.bfloat16, torch.float16)
@@ -152,6 +154,7 @@ def validate_humming_capability_contract(
         raise ValueError(f"{context}: weight dtype must be non-empty")
 
 
+@weight_container(("weight_t", "bias"))
 class PreparedDenseLinear:
     """CUDA-graph-safe cuBLAS/cuBLASLt BF16/FP16 linear projection into caller-owned output."""
 
@@ -329,6 +332,9 @@ def _normalize_humming_schemas_and_tensors(
     return layer_config, tensors
 
 
+@weight_container(
+    ("weight", "weight_scale", "weight_scale_2", "zero_point", "bias", "input_scale", "input_scale_2")
+)
 class PreparedHummingLinear:
     """CUDA-graph-safe ``humming-kernels`` dense linear projection for SM80, SM86, and SM89."""
 
