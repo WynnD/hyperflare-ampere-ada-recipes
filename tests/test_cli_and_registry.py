@@ -8,12 +8,13 @@ import sys
 import pytest
 from ignition.declaration import Recipe
 
-from hyperflare_ampere_ada_recipes import cli, parameters, recipes as recipe_registry
+from hyperflare_ampere_ada_recipes import cli, components, parameters, recipes as recipe_registry
 
 
 def test_offline_imports_do_not_load_torch():
     assert "torch" not in sys.modules
     assert parameters.ParameterGroup is not None
+    assert components.AMPERE_ADA_CAPABILITIES == ((8, 0), (8, 6), (8, 9))
 
 
 def test_recipe_registry_contract():
