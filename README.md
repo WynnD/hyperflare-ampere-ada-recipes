@@ -60,7 +60,7 @@ Install dependencies (including `ignition[prepare]`, `flare-heliopause`,
 uv sync --extra test
 ```
 
-Inspect the CLI and export a model core once recipes are registered:
+Inspect the CLI and export a model core:
 
 ```sh
 .venv/bin/ignition-ampere-ada --help

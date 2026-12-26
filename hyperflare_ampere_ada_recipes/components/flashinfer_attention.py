@@ -278,6 +278,27 @@ def compute_fa2_paged_plan_reference(
 
 
 @triton.jit
+def _fp32_to_e4m3fn_u8(x):
+    """Bit-exact RNE conversion from FP32 to IEEE E4M3FN (uint8), clamped to [-448, 448].
+
+    Runs purely in FP32/INT32 ALU instructions so SM80/SM86 (where Triton rejects
+    native ``fp8e4nv`` pointers) and SM89 execute the same zero-allocation path.
+    """
+    x_clean = tl.where(x == x, x, 0.0)
+    x_clamped = tl.clamp(x_clean, -448.0, 448.0)
+    bits = x_clamped.to(tl.int32, bitcast=True)
+    sign = (bits >> 24) & 0x80
+    abs_bits = bits & 0x7FFFFFFF
+    abs_f = abs_bits.to(tl.float32, bitcast=True)
+    # Adding 2^14 aligns the FP32 ULP to 2^-9 (E4M3FN smallest subnormal) with hardware RNE.
+    sub_u8 = (abs_f + 16384.0).to(tl.int32, bitcast=True) - 0x46800000
+    lsb = (abs_bits >> 20) & 1
+    norm_u8 = ((abs_bits + 0x7FFFF + lsb) >> 20) - 960
+    mag = tl.where(abs_bits < 0x3C800000, sub_u8, norm_u8)
+    return (sign | mag).to(tl.uint8)
+
+
+@triton.jit
 def _kv_write_kernel(
     key_ptr,
     value_ptr,
@@ -302,25 +323,34 @@ def _kv_write_kernel(
     PAGE_SIZE: tl.constexpr,
     D_K: tl.constexpr,
     D_V: tl.constexpr,
+    IS_FP8_KV: tl.constexpr = False,
 ):
-    tok = tl.program_id(0)
-    slot = tl.load(slots_ptr + tok)
+    tok = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots_ptr + tok).to(tl.int64)
     if slot < 0:
         return
     page = slot // PAGE_SIZE
     off = slot % PAGE_SIZE
-    offs_dk = tl.arange(0, D_K)
-    offs_dv = tl.arange(0, D_V)
+    offs_dk = tl.arange(0, D_K).to(tl.int64)
+    offs_dv = tl.arange(0, D_V).to(tl.int64)
     for h in range(NUM_KV_HEADS):
         k_val = tl.load(key_ptr + tok * stride_k_t + h * stride_k_h + offs_dk * stride_k_d)
+        if IS_FP8_KV:
+            k_out = _fp32_to_e4m3fn_u8(k_val.to(tl.float32))
+        else:
+            k_out = k_val.to(k_cache_ptr.dtype.element_ty)
         tl.store(
             k_cache_ptr + page * stride_kc_p + off * stride_kc_t + h * stride_kc_h + offs_dk * stride_kc_d,
-            k_val.to(k_cache_ptr.dtype.element_ty),
+            k_out,
         )
         v_val = tl.load(value_ptr + tok * stride_v_t + h * stride_v_h + offs_dv * stride_v_d)
+        if IS_FP8_KV:
+            v_out = _fp32_to_e4m3fn_u8(v_val.to(tl.float32))
+        else:
+            v_out = v_val.to(v_cache_ptr.dtype.element_ty)
         tl.store(
             v_cache_ptr + page * stride_vc_p + off * stride_vc_t + h * stride_vc_h + offs_dv * stride_vc_d,
-            v_val.to(v_cache_ptr.dtype.element_ty),
+            v_out,
         )
 
 
@@ -333,14 +363,24 @@ def paged_kv_write(
 ) -> None:
     """Scatter ``(tokens, kv_heads, head_dim)`` K/V tensors into NHD paged caches.
 
-    Tokens with ``slot_mapping[i] < 0`` are skipped without mutating KV storage.
+    Accepts ``int32`` or ``int64`` ``slot_mapping`` indices and performs 64-bit
+    cache-offset arithmetic so large strided views do not overflow signed
+    32-bit offsets. Tokens with ``slot_mapping[i] < 0`` are skipped without
+    mutating KV storage. Values written to ``float8_e4m3fn`` caches are clamped
+    to ``[-448.0, 448.0]`` and bit-exact RNE packed via ``uint8`` views so
+    SM80/SM86 (where Triton rejects ``fp8e4nv`` pointers) and SM89 work
+    without temporary GPU allocations.
     """
     if key.ndim != 3 or value.ndim != 3:
         raise ValueError("key and value must be 3D tensors [num_tokens, num_kv_heads, head_dim]")
     if k_cache.ndim != 4 or v_cache.ndim != 4:
         raise ValueError("k_cache and v_cache must be 4D NHD tensors [num_pages, page_size, num_kv_heads, head_dim]")
+    if k_cache.dtype != v_cache.dtype:
+        raise ValueError(f"k_cache dtype ({k_cache.dtype}) and v_cache dtype ({v_cache.dtype}) must match")
     if slot_mapping.ndim != 1 or slot_mapping.shape[0] != key.shape[0]:
         raise ValueError("slot_mapping must be 1D with length equal to key.shape[0]")
+    if slot_mapping.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"slot_mapping must have dtype int32 or int64, got {slot_mapping.dtype}")
     num_tokens, num_kv_heads, d_k = key.shape
     d_v = value.shape[2]
     if value.shape[0] != num_tokens or value.shape[1] != num_kv_heads:
@@ -353,12 +393,15 @@ def paged_kv_write(
         raise ValueError(f"paged_kv_write requires power-of-two head dims, got d_k={d_k}, d_v={d_v}")
     if num_tokens == 0:
         return
-    page_size = k_cache.shape[1]
+    is_fp8_kv = k_cache.dtype == torch.float8_e4m3fn
+    k_dst = k_cache.view(torch.uint8) if is_fp8_kv else k_cache
+    v_dst = v_cache.view(torch.uint8) if is_fp8_kv else v_cache
+    page_size = k_dst.shape[1]
     torch.library.wrap_triton(_kv_write_kernel)[(num_tokens,)](
         key,
         value,
-        k_cache,
-        v_cache,
+        k_dst,
+        v_dst,
         slot_mapping,
         key.stride(0),
         key.stride(1),
@@ -366,18 +409,19 @@ def paged_kv_write(
         value.stride(0),
         value.stride(1),
         value.stride(2),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        k_cache.stride(2),
-        k_cache.stride(3),
-        v_cache.stride(0),
-        v_cache.stride(1),
-        v_cache.stride(2),
-        v_cache.stride(3),
+        k_dst.stride(0),
+        k_dst.stride(1),
+        k_dst.stride(2),
+        k_dst.stride(3),
+        v_dst.stride(0),
+        v_dst.stride(1),
+        v_dst.stride(2),
+        v_dst.stride(3),
         NUM_KV_HEADS=num_kv_heads,
         PAGE_SIZE=page_size,
         D_K=d_k,
         D_V=d_v,
+        IS_FP8_KV=is_fp8_kv,
         num_warps=4,
     )
 

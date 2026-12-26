@@ -165,6 +165,9 @@ def test_prepared_dense_and_humming_linear_graph_replay_cuda():
     dense_op = PreparedDenseLinear(DenseLinearWeight(w_dense, b_dense))
     x = torch.randn((8, 512), dtype=torch.bfloat16, device=device)
     out = torch.empty((8, 256), dtype=torch.bfloat16, device=device)
+    # Warm up cuBLAS handle before entering CUDA graph capture.
+    dense_op(x, output=out)
+    torch.cuda.synchronize(device)
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         dense_op(x, output=out)
@@ -193,7 +196,7 @@ def test_prepared_dense_and_humming_linear_graph_replay_cuda():
             shape_n=256,
             shape_k=512,
             weight=packed,
-            weight_scale=w_scale,
+            weight_scale=w_scale.to(torch.bfloat16),
             weight_schema=schema,
             torch_dtype=torch.bfloat16,
         ),
@@ -258,7 +261,7 @@ def test_moe_routing_triton_matches_reference_and_humming_moe_cuda():
             shape_n=shape_n,
             shape_k=shape_k,
             weight=packed,
-            weight_scale=w_scale,
+            weight_scale=w_scale.to(torch.bfloat16),
             weight_schema=schema,
             torch_dtype=torch.bfloat16,
         ),
@@ -275,9 +278,78 @@ def test_moe_routing_triton_matches_reference_and_humming_moe_cuda():
     )
     x = torch.randn((4, shape_k), dtype=torch.bfloat16, device=device)
     out = torch.empty((8, shape_n), dtype=torch.bfloat16, device=device)
+    s_ids, e_ids, n_pad_t = routing.pack(topk)
+    moe_op(x, sorted_ids=s_ids, expert_ids=e_ids, num_tokens_padded=n_pad_t, output=out)
+    torch.cuda.synchronize(device)
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         s_ids, e_ids, n_pad_t = routing.pack(topk)
         moe_op(x, sorted_ids=s_ids, expert_ids=e_ids, num_tokens_padded=n_pad_t, output=out)
     g.replay()
     assert torch.isfinite(out).all()
+
+
+def test_paged_kv_write_and_fa2_fp8_e4m3fn_cuda():
+    device = _require_sm8x_cuda()
+    import torch
+    from hyperflare_ampere_ada_recipes.components.flashinfer_attention import (
+        FlashInferFA2PagedAttention,
+        FlashInferFA2Workspace,
+        paged_kv_write,
+    )
+
+    torch.manual_seed(17)
+    page_size = 16
+    k_cache = torch.zeros((4, page_size, 2, 256), dtype=torch.float8_e4m3fn, device=device)
+    v_cache = torch.zeros((4, page_size, 2, 256), dtype=torch.float8_e4m3fn, device=device)
+    key = torch.randn((24, 2, 256), dtype=torch.bfloat16, device=device) * 0.5
+    val = torch.randn((24, 2, 256), dtype=torch.bfloat16, device=device) * 0.5
+    key[0, 0, 0] = 600.0
+    key[0, 0, 1] = -600.0
+    val[0, 0, 0] = 0.0025
+    val[0, 0, 1] = -0.0025
+    slots = torch.arange(24, dtype=torch.int32, device=device)
+    slots[3] = -1
+
+    paged_kv_write(key, val, k_cache, v_cache, slots)
+    assert torch.isfinite(k_cache.float()).all()
+    assert torch.isfinite(v_cache.float()).all()
+    expected_k = key.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    expected_v = val.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    assert torch.equal(k_cache[0, 0].view(torch.uint8), expected_k[0])
+    assert torch.equal(v_cache[0, 0].view(torch.uint8), expected_v[0])
+    assert torch.all(k_cache[0, 3].view(torch.uint8) == 0)
+
+    ws = FlashInferFA2Workspace(device)
+    attn = FlashInferFA2PagedAttention(
+        num_qo_heads=32,
+        num_kv_heads=2,
+        head_dim_qk=256,
+        head_dim_vo=256,
+        page_size=page_size,
+        max_tokens=4,
+        batch_size=1,
+        max_pages=4,
+        workspace=ws,
+        k_cache_sample=k_cache,
+        v_cache_sample=v_cache,
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        causal=True,
+    )
+    q = torch.randn((4, 32, 256), dtype=torch.bfloat16, device=device) * 0.5
+    out = torch.zeros_like(q)
+    pt = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+    sl = torch.tensor([24], dtype=torch.int32, device=device)
+    cuq = torch.tensor([0, 4], dtype=torch.int32, device=device)
+    attn(q, k_cache, v_cache, pt, sl, cuq, out)
+    torch.cuda.synchronize(device)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        attn(q, k_cache, v_cache, pt, sl, cuq, out)
+    g.replay()
+    torch.cuda.synchronize(device)
+    k_seq = k_cache[:2].reshape(-1, 2, 256)[:24].to(torch.bfloat16)
+    v_seq = v_cache[:2].reshape(-1, 2, 256)[:24].to(torch.bfloat16)
+    ref = _sdpa_reference(q, k_seq, v_seq, causal=True)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
