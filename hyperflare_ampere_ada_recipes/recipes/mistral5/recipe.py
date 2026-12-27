@@ -264,6 +264,18 @@ class Mistral5Parameters(RecipeParameters):
         return options
 
 
+def _replacement_served_name(metadata: Path, replacement: Checkpoint) -> str:
+    """Derive the API served model name for an unregistered EXL3 replacement checkpoint."""
+    repo = replacement.repository.strip().rstrip("/\\")
+    if repo:
+        candidate = repo.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if candidate and candidate not in {".", ".."}:
+            return candidate
+    if metadata.name and metadata.name not in {".", ".."}:
+        return metadata.name
+    return replacement.served_model_name
+
+
 def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
     """Resolve local or Hugging Face NemoChonk-Nano EXL3 checkpoints passed via ``--checkpoint``."""
     config_path = metadata / "config.json"
@@ -296,6 +308,7 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
         draft_bytes=estimate.draft_bytes,
         ranks=_NANO_EXL3_RANKS if has_mtp else _NANO_EXL3_PLAIN_RANKS,
         plain_ranks=_NANO_EXL3_PLAIN_RANKS,
+        served_model_name=_replacement_served_name(metadata, replacement),
     )
 
 

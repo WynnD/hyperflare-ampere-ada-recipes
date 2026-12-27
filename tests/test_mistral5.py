@@ -688,6 +688,26 @@ def test_inspect_exl3_replacement_contracts(tmp_path):
     assert replaced.device_bytes == (16 * 16 * 32 * 2) + (8 * 8 * 32 * 2)
     assert replaced.ranks == _NANO_EXL3_RANKS
     assert replaced.plain_ranks == _NANO_EXL3_PLAIN_RANKS
+    assert replaced.served_model_name == base_ckpt.served_model_name
+
+    # Unregistered Hugging Face and local replacements derive served_model_name from their source name.
+    hf_replacement = replace(
+        base_ckpt,
+        repository="WynnD/NemoChonk-Nano-95B-A7B-Preview-exl3-1.73bpw-v7-QAD",
+    )
+    replaced_hf = _inspect_exl3_replacement(spec_dir, hf_replacement)
+    assert isinstance(replaced_hf, Checkpoint)
+    assert replaced_hf.served_model_name == "NemoChonk-Nano-95B-A7B-Preview-exl3-1.73bpw-v7-QAD"
+
+    local_replacement = replace(base_ckpt, repository=str(spec_dir))
+    replaced_local = _inspect_exl3_replacement(spec_dir, local_replacement)
+    assert isinstance(replaced_local, Checkpoint)
+    assert replaced_local.served_model_name == "nano_spec_bf16"
+
+    empty_repo_replacement = replace(base_ckpt, repository="")
+    replaced_empty = _inspect_exl3_replacement(spec_dir, empty_repo_replacement)
+    assert isinstance(replaced_empty, Checkpoint)
+    assert replaced_empty.served_model_name == "nano_spec_bf16"
 
     # Without MTP + 4-bit EXL3 embeddings: ranks fall back to plain ranks.
     plain_dir = tmp_path / "nano_plain_exl3"

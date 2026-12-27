@@ -84,6 +84,34 @@ Serve an exported core with the native `flare` executable from
 flare run CORE
 ```
 
+### Exporting and serving Mistral 5 EXL3 checkpoints
+
+The `mistral5` recipe exports registered NemoChonk-Nano-95B EXL3 aliases
+(`nemochonk-nano-95b-exl3`, `nemochonk-nano-95b-exl3-1.78bpw`) and also accepts
+unregistered NemoChonk-Nano-95B EXL3 Hugging Face repository IDs or local
+directories directly, deriving `served_model_name` from the repository or
+directory basename:
+
+```sh
+# Registered 1.66bpw checkpoint (RTX 3090 24 GiB: --prefill-chunk-size 512 keeps KV headroom comfortable)
+.venv/bin/ignition-ampere-ada export nemochonk-nano-95b-exl3 \
+  --gpus 0 --prefill-chunk-size 512 --max-concurrency 2
+
+# Unregistered 1.73bpw EXL3 checkpoints passed by Hugging Face repository ID
+.venv/bin/ignition-ampere-ada export WynnD/NemoChonk-Nano-95B-A7B-Preview-exl3-1.73bpw-v7-QAD \
+  --gpus 0 --prefill-chunk-size 512 --max-concurrency 2
+.venv/bin/ignition-ampere-ada export WynnD/NemoChonk-Nano-95B-A7B-Preview-exl3-1.73bpw-v8-EidoCal-QAD \
+  --gpus 0 --prefill-chunk-size 512 --max-concurrency 2
+```
+
+Serve an exported or published `ga102-tp1` core with native `flare` (optional
+`--kv-cache-extend 1M` enables full 1M-token host-backed KV extension on 24 GiB
+GPUs):
+
+```sh
+flare run CORE --kv-cache-extend 1M
+```
+
 Run the offline CPU test suite:
 
 ```sh
