@@ -428,3 +428,169 @@ def test_sm8x_trellis_projection_small_m_and_prefill_parity_and_graph():
                 torch.testing.assert_close(out, y, atol=0.0, rtol=0.0)
     finally:
         release_exl3_session_state(session)
+
+
+def test_select_small_m_config_paired_and_narrow_shapes():
+    from hyperflare_ampere_ada_recipes.components.exl3_small_m_gemv import (
+        _MUL1_SMALL_M_BITS,
+        _SM8X_MAX_SHARED_BYTES,
+        TrellisMul1PairedSmallMKernel,
+        select_small_m_config,
+        small_m_gemv_shared_memory_bytes,
+    )
+
+    sms = 82  # RTX 3090 (SM86)
+    # Paired MLP gate+up (19968 + 19968 = 39936): crosses 2*SM -> split_k=1 (zero split-K reductions).
+    assert select_small_m_config(m_rows=1, size_k=6656, size_n=39936, bits=2.5, sm_count=sms) == (8, 1)
+    assert select_small_m_config(m_rows=4, size_k=6656, size_n=39936, bits=2.5, sm_count=sms) == (4, 1)
+    # Paired Q+gate (4096 + 4096 = 8192): 64 blocks * 4 = 256 CTAs (~3.1 waves).
+    assert select_small_m_config(m_rows=1, size_k=6656, size_n=8192, bits=4, sm_count=sms) == (4, 4)
+    # Paired K+V (256 + 256 = 512): exact divisor split_k=26 of k128=52 -> 104 CTAs (>1 full wave).
+    assert select_small_m_config(m_rows=1, size_k=6656, size_n=512, bits=5, sm_count=sms) == (4, 26)
+
+    # Prime/semi-prime k128 must keep split_k=cap instead of collapsing to 1 or 2.
+    wk_prime, sk_prime = select_small_m_config(m_rows=1, size_k=37 * 128, size_n=512, bits=2.5, sm_count=sms)
+    assert (wk_prime, sk_prime) == (4, 26)
+    wk_semi, sk_semi = select_small_m_config(m_rows=1, size_k=86 * 128, size_n=512, bits=2.5, sm_count=sms)
+    assert (wk_semi, sk_semi) == (4, 26)
+
+    for bits in _MUL1_SMALL_M_BITS:
+        for size_n in (512, 8192, 39936):
+            smem = small_m_gemv_shared_memory_bytes(
+                m_rows=4, size_k=6656, size_n=size_n, bits=bits, sm_count=sms
+            )
+            assert smem <= _SM8X_MAX_SHARED_BYTES
+
+    k_sym = TrellisMul1PairedSmallMKernel(
+        m_rows=1, size_k=6656, size_n_a=4096, size_n_b=4096, bits=4, warps_k=4, split_k=4
+    )
+    assert (k_sym.n_blocks_a, k_sym.n_blocks_b, k_sym.total_n_blocks) == (32, 32, 64)
+    k_asym = TrellisMul1PairedSmallMKernel(
+        m_rows=2, size_k=512, size_n_a=512, size_n_b=256, bits=2.5, warps_k=4, split_k=2
+    )
+    assert (k_asym.n_blocks_a, k_asym.n_blocks_b, k_asym.total_n_blocks) == (4, 2, 6)
+    with pytest.raises(ValueError, match="multiples of 128"):
+        TrellisMul1PairedSmallMKernel(
+            m_rows=1, size_k=512, size_n_a=200, size_n_b=256, bits=3
+        )
+
+
+def test_sm8x_paired_trellis_projection_parity_and_graph():
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires Ampere/Ada CUDA GPU")
+
+    from b12x.preparation import PreparationSession
+    from hyperflare_ampere_ada_recipes.components.exl3 import (
+        EXL3TrellisWeight,
+        PairedTrellisProjection,
+        dequantize_exl3_trellis_to_bf16,
+        exl3_disposable_tensors,
+        release_exl3_session_state,
+    )
+
+    cap = torch.cuda.get_device_capability(0)
+    if cap not in ((8, 0), (8, 6), (8, 9)):
+        pytest.skip(f"requires SM80/SM86/SM89, got {cap}")
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(7)
+
+    def _rand_weight(k_dim: int, n_dim: int, bits: int | float) -> EXL3TrellisWeight:
+        half_bits = int(round(bits * 2))
+        trellis = torch.randint(
+            -32768, 32767, (k_dim // 16, n_dim // 16, half_bits * 8), dtype=torch.int16, device=device
+        )
+        suh = torch.where(torch.rand(k_dim, device=device) > 0.5, 1.0, -1.0).to(torch.float16)
+        svh = torch.where(torch.rand(n_dim, device=device) > 0.5, 1.0, -1.0).to(torch.float16)
+        return EXL3TrellisWeight(
+            trellis=trellis, suh=suh, svh=svh, bits=bits, in_features=k_dim, out_features=n_dim
+        )
+
+    session = PreparationSession()
+    try:
+        # 1. Same-bits asymmetric pair with distinct suh/svh (both small-M paired and M=64 fallback).
+        k, n_a, n_b, bits = 512, 512, 256, 2.5
+        w_a = _rand_weight(k, n_a, bits)
+        w_b = _rand_weight(k, n_b, bits)
+        assert not torch.equal(w_a.suh, w_b.suh)
+        ref_a = dequantize_exl3_trellis_to_bf16(w_a)
+        ref_b = dequantize_exl3_trellis_to_bf16(w_b)
+
+        for rows in (1, 4, 64):
+            x = torch.randn((rows, k), dtype=torch.bfloat16, device=device) * 0.1
+            out_a = torch.empty((rows, n_a), dtype=torch.bfloat16, device=device)
+            out_b = torch.empty((rows, n_b), dtype=torch.bfloat16, device=device)
+            paired = PairedTrellisProjection(
+                x, w_a, w_b, out_a, out_b, session=session, name=f"paired_m{rows}"
+            )
+            if rows <= 8:
+                assert paired._use_paired_small_m
+            else:
+                assert not paired._use_paired_small_m
+            paired._finalize()
+            y_a, y_b = paired(x)
+            torch.testing.assert_close(y_a, (x.float() @ ref_a.float().t()).to(torch.bfloat16), atol=5e-2, rtol=5e-2)
+            torch.testing.assert_close(y_b, (x.float() @ ref_b.float().t()).to(torch.bfloat16), atol=5e-2, rtol=5e-2)
+
+            if rows == 4:
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    paired(x, output_a=out_a, output_b=out_b)
+                # Poison disposable scratch with NaN and verify clean multi-replay + counter reset
+                for _ in range(2):
+                    out_a.zero_()
+                    out_b.zero_()
+                    if paired._small_m_partials is not None:
+                        paired._small_m_partials.fill_(float("nan"))
+                    g.replay()
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(out_a, y_a, atol=0.0, rtol=0.0)
+                    torch.testing.assert_close(out_b, y_b, atol=0.0, rtol=0.0)
+                    if paired._small_m_counters is not None:
+                        assert int(paired._small_m_counters.max().item()) == 0
+                assert len(exl3_disposable_tensors(session)) > 0
+                fn_a, fn_b = paired.functional(session=session)(x, output_a=out_a, output_b=out_b)
+                torch.testing.assert_close(fn_a, y_a, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(fn_b, y_b, atol=0.0, rtol=0.0)
+
+        # 2. Wide paired projection exercising split_k == 1 (warps_k == 8) path.
+        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        wide_n = max(128, ((sm_count * 128 + 127) // 128) * 128)
+        w_wa = _rand_weight(1024, wide_n, 2.5)
+        w_wb = _rand_weight(1024, wide_n, 2.5)
+        xw = torch.randn((1, 1024), dtype=torch.bfloat16, device=device) * 0.1
+        owa = torch.empty((1, wide_n), dtype=torch.bfloat16, device=device)
+        owb = torch.empty((1, wide_n), dtype=torch.bfloat16, device=device)
+        wide_paired = PairedTrellisProjection(xw, w_wa, w_wb, owa, owb, session=session, name="paired_wide_sk1")
+        assert wide_paired._use_paired_small_m
+        wide_paired._finalize()
+        assert wide_paired._small_m_compiled is not None and wide_paired._small_m_compiled.split_k == 1
+        ywa, ywb = wide_paired(xw)
+        torch.testing.assert_close(
+            ywa, (xw.float() @ dequantize_exl3_trellis_to_bf16(w_wa).float().t()).to(torch.bfloat16), atol=5e-2, rtol=5e-2
+        )
+        torch.testing.assert_close(
+            ywb, (xw.float() @ dequantize_exl3_trellis_to_bf16(w_wb).float().t()).to(torch.bfloat16), atol=5e-2, rtol=5e-2
+        )
+
+        # 3. Mismatched-bits pair transparently falls back to two TrellisProjections.
+        w_3 = _rand_weight(512, 256, 3)
+        w_4 = _rand_weight(512, 256, 4)
+        x1 = torch.randn((1, 512), dtype=torch.bfloat16, device=device) * 0.1
+        oa = torch.empty((1, 256), dtype=torch.bfloat16, device=device)
+        ob = torch.empty((1, 256), dtype=torch.bfloat16, device=device)
+        mixed = PairedTrellisProjection(x1, w_3, w_4, oa, ob, session=session, name="paired_mixed")
+        assert not mixed._use_paired_small_m
+        mixed._finalize()
+        ya, yb = mixed(x1)
+        torch.testing.assert_close(
+            ya, (x1.float() @ dequantize_exl3_trellis_to_bf16(w_3).float().t()).to(torch.bfloat16), atol=5e-2, rtol=5e-2
+        )
+        torch.testing.assert_close(
+            yb, (x1.float() @ dequantize_exl3_trellis_to_bf16(w_4).float().t()).to(torch.bfloat16), atol=5e-2, rtol=5e-2
+        )
+    finally:
+        release_exl3_session_state(session)

@@ -13,6 +13,7 @@ from ignition.preparation.persistent import persistent_copy
 
 from hyperflare_ampere_ada_recipes.components.exl3 import (
     EXL3TrellisWeight,
+    PairedTrellisProjection,
     TrellisProjection,
 )
 from hyperflare_ampere_ada_recipes.components.flashinfer_attention import (
@@ -203,27 +204,65 @@ class PreparedAttention(torch.nn.Module):
                 name=f"{prefix}.qkv_proj",
             )
             self.qkv_split = None
+            self.q_gate_paired = None
+            self.k_v_paired = None
         else:
             self.qkv_fused = None
-            slices = (
-                ("q_proj", scratch.q_slice),
-                ("k_proj", scratch.k_slice),
-                ("v_proj", scratch.v_slice),
-                ("gate_proj", scratch.gate_slice),
-            )
-            self.qkv_split = tuple(
-                resolve_linear(
-                    part,
-                    source=scratch.output,
-                    output=dst,
-                    device=device,
-                    locks=locks,
-                    warmup_tokens=warmup_tokens,
-                    session=session,
-                    name=f"{prefix}.{proj_name}",
+            q_w, k_w, v_w, gate_w = weights.qkv
+            if (
+                session is not None
+                and isinstance(q_w, EXL3TrellisWeight)
+                and isinstance(k_w, EXL3TrellisWeight)
+                and isinstance(v_w, EXL3TrellisWeight)
+                and isinstance(gate_w, EXL3TrellisWeight)
+            ):
+                assert (
+                    scratch.q_slice is not None
+                    and scratch.k_slice is not None
+                    and scratch.v_slice is not None
+                    and scratch.gate_slice is not None
                 )
-                for part, (proj_name, dst) in zip(weights.qkv, slices, strict=True)
-            )
+                self.q_gate_paired = PairedTrellisProjection(
+                    scratch.output,
+                    q_w,
+                    gate_w,
+                    scratch.q_slice,
+                    scratch.gate_slice,
+                    session=session,
+                    name=f"{prefix}.q_gate_proj",
+                )
+                self.k_v_paired = PairedTrellisProjection(
+                    scratch.output,
+                    k_w,
+                    v_w,
+                    scratch.k_slice,
+                    scratch.v_slice,
+                    session=session,
+                    name=f"{prefix}.k_v_proj",
+                )
+                self.qkv_split = None
+            else:
+                self.q_gate_paired = None
+                self.k_v_paired = None
+                slices = (
+                    ("q_proj", scratch.q_slice),
+                    ("k_proj", scratch.k_slice),
+                    ("v_proj", scratch.v_slice),
+                    ("gate_proj", scratch.gate_slice),
+                )
+                self.qkv_split = tuple(
+                    resolve_linear(
+                        part,
+                        source=scratch.output,
+                        output=dst,
+                        device=device,
+                        locks=locks,
+                        warmup_tokens=warmup_tokens,
+                        session=session,
+                        name=f"{prefix}.{proj_name}",
+                    )
+                    for part, (proj_name, dst) in zip(weights.qkv, slices, strict=True)
+                )
         self.o_proj = resolve_linear(
             weights.output,
             source=scratch.gated,
@@ -327,6 +366,17 @@ class PreparedAttention(torch.nn.Module):
                     a.heads * a.value_dim,
                 ),
                 dim=-1,
+            )
+        elif self.q_gate_paired is not None and self.k_v_paired is not None:
+            q_in, gate = self.q_gate_paired(
+                flat,
+                output_a=self.scratch.q_slice[:tokens],
+                output_b=self.scratch.gate_slice[:tokens],
+            )
+            k_in, v_in = self.k_v_paired(
+                flat,
+                output_a=self.scratch.k_slice[:tokens],
+                output_b=self.scratch.v_slice[:tokens],
             )
         else:
             q_proj, k_proj, v_proj, gate_proj = self.qkv_split
