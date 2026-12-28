@@ -276,14 +276,22 @@ def _replacement_served_name(metadata: Path, replacement: Checkpoint) -> str:
     return replacement.served_model_name
 
 
-def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint:
     """Resolve local or Hugging Face NemoChonk-Nano EXL3 checkpoints passed via ``--checkpoint``."""
     config_path = metadata / "config.json"
     if not config_path.is_file():
-        return None
+        raise UsageError(f"{replacement.alias}: checkpoint directory {metadata} is missing config.json")
     raw = json.loads(config_path.read_text(encoding="utf-8"))
-    if raw.get("model_type") != "nemochonk" or not is_exl3_quantization(raw.get("quantization_config")):
-        return None
+    if raw.get("model_type") != "nemochonk":
+        raise UsageError(
+            f"{replacement.alias}: Ampere/Ada Mistral 5 EXL3 requires model_type='nemochonk'; "
+            f"got {raw.get('model_type')!r}"
+        )
+    if not is_exl3_quantization(raw.get("quantization_config")):
+        raise UsageError(
+            f"{replacement.alias}: Ampere/Ada Mistral 5 recipe requires an EXL3 quantized checkpoint "
+            "(quantization_config.quant_method='exl3')"
+        )
     try:
         cfg = Mistral5Config.from_hf_dict(raw)
     except ValueError as exc:

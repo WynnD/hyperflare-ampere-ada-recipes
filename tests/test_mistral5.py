@@ -735,12 +735,28 @@ def test_inspect_exl3_replacement_contracts(tmp_path):
     assert replaced_plain.ranks == _NANO_EXL3_PLAIN_RANKS
     assert replaced_plain.plain_ranks == _NANO_EXL3_PLAIN_RANKS
 
-    # Non-EXL3 or missing config returns None.
+    # Single-shard checkpoint without index JSON is inspected cleanly.
+    single_dir = tmp_path / "nano_single_shard"
+    single_dir.mkdir()
+    (single_dir / "config.json").write_text(json.dumps(_sample_hf_nano_config(include_mtp=False)), encoding="utf-8")
+    _write_safetensors_header(single_dir / "model.safetensors", plain_tensors)
+    replaced_single = _inspect_exl3_replacement(single_dir, base_ckpt)
+    assert isinstance(replaced_single, Checkpoint)
+    assert replaced_single.device_bytes == (64 * 65 * 2) + (16 * 16 * 32 * 2)
+
+    # Non-EXL3 or missing config fails closed with UsageError.
     non_exl3 = tmp_path / "non_exl3"
     non_exl3.mkdir()
     (non_exl3 / "config.json").write_text(json.dumps(_sample_hf_nano_config(quant_method=None)), encoding="utf-8")
-    assert _inspect_exl3_replacement(non_exl3, base_ckpt) is None
-    assert _inspect_exl3_replacement(tmp_path / "missing", base_ckpt) is None
+    with pytest.raises(UsageError, match="EXL3 quantized checkpoint"):
+        _inspect_exl3_replacement(non_exl3, base_ckpt)
+    with pytest.raises(UsageError, match="missing config.json"):
+        _inspect_exl3_replacement(tmp_path / "missing", base_ckpt)
+    # Full registry resolution also fails closed instead of cloning the default EXL3 checkpoint.
+    from hyperflare_ampere_ada_recipes import recipes as _recipes
+
+    with pytest.raises(UsageError, match="EXL3 quantized checkpoint"):
+        _recipes.resolve(str(non_exl3))
 
     # Non-Nano geometry fails closed with UsageError.
     wrong_geom = tmp_path / "wrong_geom"

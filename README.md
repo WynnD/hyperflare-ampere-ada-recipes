@@ -40,7 +40,7 @@ binary with zero Python at runtime.
 |---|---|---|---|
 | `muse_glimmer` | `muse-glimmer-1.5-30b-int4` | TP=1 Muse-Glimmer-1.5-30B QAD INT4 (`fractional_q4`, hybrid SWA-2048 + Global NoPE FlashInfer FA2, language-model only) | Qualified on SM86 (RTX 3090 24 GiB: `ignition-ampere-ada export` + `flare run`); SM80 and SM89 qualification pending |
 | `muse_glimmer` | `muse-glimmer-1.5-30b-nvfp4` | TP=1 Muse-Glimmer-1.5-30B QAD NVFP4 (ModelOpt NVFP4, hybrid SWA-2048 + Global NoPE FlashInfer FA2, language-model only) | Implemented for SM80/SM86/SM89; live export and `flare run` qualification pending |
-| `mistral5` | `nemochonk-nano-95b-exl3` | TP=1 NemoChonk-Nano-95B EXL3 MUL1 1.66bpw QAD (mixed-rate MCKP routed experts, pinned host-mapped BF16 embeddings on GPUs with `<= 36 GiB` VRAM, optional 1-layer MTP-3 drafter, language-model only) | Qualified on SM86 (RTX 3090 24 GiB `ga102-tp1`: `ignition-ampere-ada export` + `flare run`); SM80 and SM89 qualification pending |
+| `mistral5` | `nemochonk-nano-95b-exl3` | TP=1 NemoChonk-Nano-95B EXL3 MUL1 1.66bpw QAD (mixed-rate MCKP routed experts, pinned host-mapped BF16 embeddings, optional 1-layer MTP-3 drafter, language-model only) | Qualified on SM86 (RTX 3090 24 GiB `ga102-tp1`: `ignition-ampere-ada export` + `flare run`); SM80 and SM89 qualification pending |
 | `mistral5` | `nemochonk-nano-95b-exl3-1.78bpw` | TP=1 NemoChonk-Nano-95B EXL3 MUL1 1.78bpw QAD (uniform routed experts, 4-bit EXL3 GPU embeddings, optional 1-layer MTP-3 drafter, language-model only) | Implemented for SM80/SM86/SM89; live export and `flare run` qualification pending |
 
 ## Repository layout

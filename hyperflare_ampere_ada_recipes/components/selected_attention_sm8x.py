@@ -3366,7 +3366,9 @@ class PreparedSelectedAttention:
                         return (a, k, v, pt, r, pos, ids, out), a.clone()
 
                     args, seed = benchmark_resource(session, ("selected_gqa_sm8x", name), inputs)
-                    produce = lambda: args[0].copy_(seed)
+
+                    def produce():
+                        return args[0].copy_(seed)
                     if gate is not None:
                         gate = benchmark_resource(
                             session,

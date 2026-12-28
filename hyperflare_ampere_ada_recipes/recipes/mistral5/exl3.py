@@ -149,14 +149,32 @@ def estimate_mistral5_exl3_bytes(
     estimates the breakdown from ``metadata.total_size``, ``weight_map`` prefixes,
     and ``config.json`` geometry without requiring shard files on disk.
     """
-    index_path = snapshot_dir / "model.safetensors.index.json"
-    if not index_path.is_file():
-        raise ValueError(f"{snapshot_dir}: missing model.safetensors.index.json for EXL3 checkpoint")
-    index = json.loads(index_path.read_text(encoding="utf-8"))
-    if not isinstance(index, Mapping):
-        raise ValueError(f"{snapshot_dir}: model.safetensors.index.json must contain a JSON object")
-    weight_map = index.get("weight_map")
-    shards = sorted(set(weight_map.values())) if isinstance(weight_map, Mapping) and weight_map else []
+    index_path: Path | None = None
+    for candidate_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        candidate = snapshot_dir / candidate_name
+        if candidate.is_file():
+            index_path = candidate
+            break
+
+    index: Mapping[str, Any] | None = None
+    weight_map: Any = None
+    shards: list[str] = []
+    if index_path is not None:
+        loaded_index = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded_index, Mapping):
+            raise ValueError(f"{snapshot_dir}: {index_path.name} must contain a JSON object")
+        index = loaded_index
+        weight_map = index.get("weight_map")
+        shards = sorted(set(weight_map.values())) if isinstance(weight_map, Mapping) and weight_map else []
+    else:
+        for single_name in ("model.safetensors", "consolidated.safetensors"):
+            if (snapshot_dir / single_name).is_file():
+                shards = [single_name]
+                break
+        if not shards:
+            raise ValueError(
+                f"{snapshot_dir}: missing safetensors index or single-shard file for EXL3 checkpoint"
+            )
 
     if shards and all((snapshot_dir / shard).is_file() for shard in shards):
         backbone_bytes = 0

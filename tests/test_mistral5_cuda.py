@@ -366,7 +366,6 @@ def _routed_experts_ref(hidden, experts_list, topk_ids, topk_weights, clamp_scal
 def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
     device = _require_sm8x_cuda()
     import torch
-    from b12x.preparation import PreparationSession
     from hyperflare_ampere_ada_recipes.components.exl3 import (
         EXL3MixedRateRoutedExpertsWeight,
         EXL3RoutedExpertsWeight,
@@ -580,7 +579,6 @@ def _gdp_naive_fp32_ref(q, k, v, a, b, a_log, dt_bias, init_state, cu_seqlens, *
 def test_gdp_prefill_sm8x_parity_cuda():
     device = _require_sm8x_cuda()
     import torch
-    from ignition.preparation.tuning import RecordedPreparationSession
     from hyperflare_ampere_ada_recipes.components import gdp_prefill_sm8x
 
     gen = torch.Generator(device=device).manual_seed(501)
@@ -1005,7 +1003,6 @@ def test_wide_residual_gated_rms_norm_and_clamped_relu2_parity_cuda():
 def test_mistral5_ops_cuda_graph_capture_and_replay_allocation_stability():
     device = _require_sm8x_cuda()
     import torch
-    from b12x.preparation import PreparationSession
     from hyperflare_ampere_ada_recipes.components.exl3 import (
         TrellisProjection,
         release_exl3_session_state,

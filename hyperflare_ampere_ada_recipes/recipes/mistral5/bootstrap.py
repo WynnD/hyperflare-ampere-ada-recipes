@@ -83,7 +83,7 @@ from .decoder import (
 )
 from .frontend import VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
 from .gdp import GDPMultiLayerRecords
-from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
+from .mtp import MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
 from .recipe import (
     RECIPE,
@@ -1046,9 +1046,6 @@ class _PreparedSpeculativeRound:
 
         assert self.verify_decoder.scratch.logits is not None
         logits_bw = self.verify_decoder.scratch.logits.view(batch, width, vocab)
-        draft_lane_logits = ctx.mtp.decode_lane(batch).logits
-        assert draft_lane_logits is not None
-        draft_logits_view = draft_lane_logits.view(batch, 1, vocab)
         seed_view = ctx.requests.seed.view(torch.int64)[:batch]
         offset_view = ctx.draft_offset[:batch]
 
@@ -1060,19 +1057,25 @@ class _PreparedSpeculativeRound:
             row_offsets=self.verify_metadata.gdp.query_start_loc[:batch],
             workspace=self.sampling_scratch["target"],
         )
-        self.proposals = tuple(
-            PreparedDraftDistribution(
-                draft_logits_view,
-                *row_args,
-                self.drafts,
-                prefix_offset=step,
-                seed=seed_view,
-                offset=offset_view,
-                sampled=self.sampled,
-                workspace=self.sampling_scratch["proposal"],
+        if width > 1:
+            draft_lane_logits = ctx.mtp.decode_lane(batch).logits
+            assert draft_lane_logits is not None
+            draft_logits_view = draft_lane_logits.view(batch, 1, vocab)
+            self.proposals = tuple(
+                PreparedDraftDistribution(
+                    draft_logits_view,
+                    *row_args,
+                    self.drafts,
+                    prefix_offset=step,
+                    seed=seed_view,
+                    offset=offset_view,
+                    sampled=self.sampled,
+                    workspace=self.sampling_scratch["proposal"],
+                )
+                for step in range(width - 1)
             )
-            for step in range(width - 1)
-        )
+        else:
+            self.proposals = ()
         self.target_dist.prepare()
         for proposal in self.proposals:
             proposal.prepare()
@@ -1476,11 +1479,7 @@ def prepare(
     cleanup = _RankCleanup(device)
     try:
         low_vram_discrete = _is_low_vram_discrete_gpu(device)
-        host_weight_allocator = (
-            core_storage.host_allocate
-            if (core_storage is not None and low_vram_discrete)
-            else None
-        )
+        host_weight_allocator = core_storage.host_allocate if core_storage is not None else None
 
         with phase(progress, "Load model weights"):
             weights = Mistral5Weights.load(
