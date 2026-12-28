@@ -8,8 +8,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 
+from ignition.preparation.persistent import persistent_copy
+
+from hyperflare_ampere_ada_recipes.components.exl3 import (
+    EXL3TrellisWeight,
+    TrellisProjection,
+)
 from hyperflare_ampere_ada_recipes.components.flashinfer_attention import (
     FlashInferFA2PagedAttention,
     FlashInferFA2Workspace,
@@ -17,22 +22,15 @@ from hyperflare_ampere_ada_recipes.components.flashinfer_attention import (
 from hyperflare_ampere_ada_recipes.components.linear import (
     HummingLinearWeight,
     PreparedHummingLinear,
-    prepare_linear,
 )
-from .attention import AttentionScratch, PreparedAttention
-from .model import decoder_layer, norm
-
-
-def _resolve_linear(
-    weight: PreparedHummingLinear | HummingLinearWeight,
-    *,
-    device: torch.device,
-    locks: torch.Tensor | None,
-    warmup_tokens: int,
-) -> PreparedHummingLinear:
-    if isinstance(weight, PreparedHummingLinear):
-        return weight
-    return prepare_linear(weight, device=device, locks=locks, warmup_tokens=warmup_tokens)
+from .attention import AttentionScratch, PreparedAttention, StepAttentionContext, resolve_linear
+from .config import PAGE_TOKENS
+from .kernels import (
+    fused_postnorm_add_prenorm,
+    fused_silu_mul,
+    fused_softcap_slice,
+    rmsnorm,
+)
 
 
 @dataclass(frozen=True)
@@ -40,6 +38,7 @@ class Scratch:
     """Shared per-graph activation scratch for Muse Glimmer decoding."""
 
     embedding: torch.Tensor
+    normed: torch.Tensor
     attention: AttentionScratch
     mlp_gate_up: torch.Tensor | None
     mlp_gate: torch.Tensor | None
@@ -48,6 +47,7 @@ class Scratch:
     mlp_output: torch.Tensor
     hidden: torch.Tensor
     logits: torch.Tensor
+    logits_padded: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -61,6 +61,7 @@ class Scratch:
         buffers=None,
         fused: bool = True,
         include_window: bool = True,
+        exl3: bool = False,
     ) -> Scratch:
         from ignition.preparation.scratch import GraphBufferPool
 
@@ -71,6 +72,7 @@ class Scratch:
             return buffers.zeros(shape, dtype)
 
         embedding = zeros((tokens, config.hidden))
+        normed = zeros((tokens, config.hidden))
         root_buffers = buffers
         attention_cursor = buffers.fork()
         attention = AttentionScratch.allocate(
@@ -96,21 +98,33 @@ class Scratch:
         mlp_output = feedforward_cursor.zeros((tokens, config.hidden), torch.bfloat16)
         root_buffers.join(attention_cursor, feedforward_cursor)
 
+        hidden = root_buffers.zeros((samples, config.hidden), torch.bfloat16)
+        logits = root_buffers.zeros((samples, config.vocabulary), torch.bfloat16)
+        padded_vocab = ((config.vocabulary + 127) // 128) * 128
+        logits_padded = (
+            root_buffers.zeros((samples, padded_vocab), torch.bfloat16)
+            if (exl3 and padded_vocab != config.vocabulary)
+            else None
+        )
+
         return cls(
             embedding=embedding,
+            normed=normed,
             attention=attention,
             mlp_gate_up=mlp_gate_up,
             mlp_gate=mlp_gate,
             mlp_up=mlp_up,
             mlp_act=mlp_act,
             mlp_output=mlp_output,
-            hidden=root_buffers.zeros((samples, config.hidden), torch.bfloat16),
-            logits=root_buffers.zeros((samples, config.vocabulary), torch.bfloat16),
+            hidden=hidden,
+            logits=logits,
+            logits_padded=logits_padded,
         )
 
     def rows(self, tokens: int, samples: int) -> Scratch:
         return type(self)(
             embedding=self.embedding[:tokens],
+            normed=self.normed[:tokens],
             attention=self.attention.rows(tokens),
             mlp_gate_up=None if self.mlp_gate_up is None else self.mlp_gate_up[:tokens],
             mlp_gate=None if self.mlp_gate is None else self.mlp_gate[:tokens],
@@ -119,11 +133,12 @@ class Scratch:
             mlp_output=self.mlp_output[:tokens],
             hidden=self.hidden[:samples],
             logits=self.logits[:samples],
+            logits_padded=None if self.logits_padded is None else self.logits_padded[:samples],
         )
 
 
 class PreparedFeedForward(torch.nn.Module):
-    """SwiGLU MLP backed by Humming W4A16 projections on SM80/SM86/SM89."""
+    """SwiGLU MLP backed by Humming W4A16 or EXL3 MUL1 projections on SM80/SM86/SM89."""
 
     def __init__(
         self,
@@ -131,28 +146,69 @@ class PreparedFeedForward(torch.nn.Module):
         scratch: Scratch,
         *,
         locks: torch.Tensor | None = None,
+        session=None,
+        name_prefix: str = "",
     ) -> None:
         super().__init__()
         self.scratch = scratch
         device = scratch.embedding.device
         warmup_tokens = int(scratch.embedding.shape[0])
-        if isinstance(weights.mlp_gate_up, (PreparedHummingLinear, HummingLinearWeight)):
-            self.gate_up_fused = _resolve_linear(
-                weights.mlp_gate_up, device=device, locks=locks, warmup_tokens=warmup_tokens
+        if isinstance(
+            weights.mlp_gate_up,
+            (PreparedHummingLinear, HummingLinearWeight, EXL3TrellisWeight, TrellisProjection),
+        ):
+            assert scratch.mlp_gate_up is not None
+            self.gate_up_fused = resolve_linear(
+                weights.mlp_gate_up,
+                source=scratch.normed,
+                output=scratch.mlp_gate_up,
+                device=device,
+                locks=locks,
+                warmup_tokens=warmup_tokens,
+                session=session,
+                name=f"{name_prefix}mlp.gate_up_proj",
             )
             self.gate_proj = None
             self.up_proj = None
         else:
             gate_w, up_w = weights.mlp_gate_up
+            assert scratch.mlp_gate is not None and scratch.mlp_up is not None
             self.gate_up_fused = None
-            self.gate_proj = _resolve_linear(gate_w, device=device, locks=locks, warmup_tokens=warmup_tokens)
-            self.up_proj = _resolve_linear(up_w, device=device, locks=locks, warmup_tokens=warmup_tokens)
-        self.down_proj = _resolve_linear(
-            weights.mlp_down, device=device, locks=locks, warmup_tokens=warmup_tokens
+            self.gate_proj = resolve_linear(
+                gate_w,
+                source=scratch.normed,
+                output=scratch.mlp_gate,
+                device=device,
+                locks=locks,
+                warmup_tokens=warmup_tokens,
+                session=session,
+                name=f"{name_prefix}mlp.gate_proj",
+            )
+            self.up_proj = resolve_linear(
+                up_w,
+                source=scratch.normed,
+                output=scratch.mlp_up,
+                device=device,
+                locks=locks,
+                warmup_tokens=warmup_tokens,
+                session=session,
+                name=f"{name_prefix}mlp.up_proj",
+            )
+        self.down_proj = resolve_linear(
+            weights.mlp_down,
+            source=scratch.mlp_act,
+            output=scratch.mlp_output,
+            device=device,
+            locks=locks,
+            warmup_tokens=warmup_tokens,
+            session=session,
+            name=f"{name_prefix}mlp.down_proj",
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        flat = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
+        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if not flat.is_contiguous():
+            flat = flat.contiguous()
         tokens = flat.shape[0]
         if self.gate_up_fused is not None:
             projected = self.gate_up_fused(flat, output=self.scratch.mlp_gate_up[:tokens])
@@ -160,14 +216,13 @@ class PreparedFeedForward(torch.nn.Module):
         else:
             gate = self.gate_proj(flat, output=self.scratch.mlp_gate[:tokens])
             up = self.up_proj(flat, output=self.scratch.mlp_up[:tokens])
-        act = self.scratch.mlp_act[:tokens]
-        act.copy_(F.silu(gate) * up)
+        act = fused_silu_mul(gate, up, self.scratch.mlp_act[:tokens])
         out = self.down_proj(act, output=self.scratch.mlp_output[:tokens])
         return out.view_as(hidden_states)
 
 
 class SoftcappedHeadProjection:
-    """Apply Humming lm_head projection followed by Muse Glimmer output multiplier and softcap."""
+    """Apply Humming or EXL3 lm_head projection followed by Muse Glimmer output multiplier and softcap."""
 
     def __init__(
         self,
@@ -176,16 +231,54 @@ class SoftcappedHeadProjection:
         *,
         output_multiplier: float,
         softcap: float,
+        hidden_buffer: torch.Tensor | None = None,
+        padded_buffer: torch.Tensor | None = None,
+        locks: torch.Tensor | None = None,
+        session=None,
+        name: str = "lm_head",
     ) -> None:
-        self.head = head
         self.output_buffer = output_buffer
         self.output_multiplier = float(output_multiplier)
         self.softcap = float(softcap)
+        if isinstance(head, EXL3TrellisWeight):
+            if hidden_buffer is None:
+                raise ValueError(f"{name}: EXL3 SoftcappedHeadProjection requires hidden_buffer")
+            raw_target = (
+                padded_buffer
+                if (padded_buffer is not None and head.out_features == padded_buffer.shape[1])
+                else output_buffer
+            )
+            self.raw_target = raw_target
+            self.head = resolve_linear(
+                head,
+                source=hidden_buffer,
+                output=raw_target,
+                device=output_buffer.device,
+                locks=locks,
+                warmup_tokens=int(hidden_buffer.shape[0]),
+                session=session,
+                name=name,
+            )
+        else:
+            self.raw_target = (
+                padded_buffer
+                if (
+                    padded_buffer is not None
+                    and getattr(head, "out_features", output_buffer.shape[1]) == padded_buffer.shape[1]
+                )
+                else output_buffer
+            )
+            self.head = head
 
     def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
         rows = hidden.shape[0]
-        logits = self.head(hidden.contiguous(), output=self.output_buffer[:rows])
-        return torch.tanh(logits * (self.output_multiplier / self.softcap)) * self.softcap
+        raw = self.head(hidden.contiguous(), output=self.raw_target[:rows])
+        return fused_softcap_slice(
+            raw,
+            self.output_buffer[:rows],
+            output_multiplier=self.output_multiplier,
+            softcap=self.softcap,
+        )
 
 
 class PreparedDecoder:
@@ -204,6 +297,8 @@ class PreparedDecoder:
         swa_attention: FlashInferFA2PagedAttention | None = None,
         global_attention: FlashInferFA2PagedAttention | None = None,
         shared_head=None,
+        session=None,
+        name_prefix: str = "",
     ) -> None:
         self.weights = weights
         self.scratch = scratch
@@ -212,9 +307,11 @@ class PreparedDecoder:
         self.mode = mode
         c = weights.config.text
         device = scratch.embedding.device
+        self.rms_norm_eps = float(c["rms_norm_eps"])
+        self.post_norm_eps = float(c["post_norm_eps"])
 
-        self.embedding_norm = norm("rms", dimension=c["hidden_size"], eps=c["rms_norm_eps"], with_scale=False)
-        self.layers = []
+        self.attentions: list[PreparedAttention] = []
+        self.feedforwards: list[PreparedFeedForward] = []
         for index, layer_weights in enumerate(weights.layers):
             geometry = weights.config.attention(index)
             layer_attention = swa_attention if geometry.window > 0 else global_attention
@@ -229,25 +326,108 @@ class PreparedDecoder:
                 mode=mode,
                 locks=locks,
                 attention=layer_attention,
+                session=session,
+                name_prefix=name_prefix,
             )
-            feedforward = PreparedFeedForward(layer_weights, scratch, locks=locks)
-            self.layers.append(decoder_layer(weights.config, layer_weights, attention, feedforward))
-        self.norm = norm("rms", weights.norm, dimension=c["hidden_size"], eps=c["rms_norm_eps"])
-        self.head_linear = (
-            shared_head
-            if shared_head is not None
-            else _resolve_linear(
-                weights.head,
+            feedforward = PreparedFeedForward(
+                layer_weights,
+                scratch,
+                locks=locks,
+                session=session,
+                name_prefix=f"{name_prefix}layer{index}.",
+            )
+            self.attentions.append(attention)
+            self.feedforwards.append(feedforward)
+
+        # Hoist shared RoPE inverse frequencies and SWA decode geometry once per decoder.
+        first_swa = next(i for i in range(weights.config.layers) if weights.config.attention(i).window > 0)
+        swa_geom = weights.config.attention(first_swa)
+        self.swa_window = int(swa_geom.window)
+        self.rope_inverse = persistent_copy(
+            1.0
+            / (
+                swa_geom.theta
+                ** (
+                    torch.arange(0, swa_geom.rotary_dim, 2, dtype=torch.float32, device=device)
+                    / swa_geom.rotary_dim
+                )
+            )
+        )
+        self.swa_row_stride = pool.window_page_stride(first_swa) if mode == "decode" else 0
+        self.swa_columns = (
+            persistent_copy(torch.arange(swa_geom.window // PAGE_TOKENS, dtype=torch.int32, device=device))
+            if mode == "decode"
+            else None
+        )
+        self.token_arange = persistent_copy(torch.arange(int(scratch.embedding.shape[0]), device=device))
+
+        head_source = weights.head if shared_head is None else shared_head
+        if isinstance(head_source, (HummingLinearWeight,)):
+            head_source = resolve_linear(
+                head_source,
+                source=scratch.hidden,
+                output=scratch.logits,
                 device=device,
                 locks=locks,
                 warmup_tokens=int(scratch.hidden.shape[0]),
+                session=session,
+                name=f"{name_prefix}lm_head",
             )
-        )
         self.head = SoftcappedHeadProjection(
-            self.head_linear,
+            head_source,
             scratch.logits,
             output_multiplier=float(c["output_multiplier"]),
             softcap=float(c["final_logit_softcapping"]),
+            hidden_buffer=scratch.hidden,
+            padded_buffer=scratch.logits_padded,
+            locks=locks,
+            session=session,
+            name=f"{name_prefix}lm_head",
+        )
+        self.head_linear = self.head.head
+
+    def _build_step_context(self, m, tokens: int) -> StepAttentionContext:
+        pos_clamped = m.positions.clamp_min(0)
+        freq = pos_clamped.float()[:, None] * self.rope_inverse[None]
+        cos = freq.cos().bfloat16()
+        sin = freq.sin().bfloat16()
+
+        columns = (pos_clamped // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
+        pages_tok = m.token_page_table[self.token_arange[:tokens], columns]
+        global_slots = torch.where(
+            m.positions >= 0,
+            pages_tok.long() * PAGE_TOKENS + m.positions.remainder(PAGE_TOKENS).long(),
+            torch.full_like(m.positions, -1, dtype=torch.int64),
+        )
+        global_lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
+
+        if self.mode == "decode":
+            assert self.swa_columns is not None
+            swa_pages = (m.state_rows[:, None] * self.swa_row_stride + self.swa_columns[None]).int()
+            swa_lengths = global_lengths.clamp(max=self.swa_window)
+            swa_slots = torch.where(
+                m.positions >= 0,
+                m.state_rows[m.requests].long() * (self.swa_row_stride * PAGE_TOKENS)
+                + m.positions.remainder(self.swa_window).long(),
+                torch.full_like(m.positions, -1, dtype=torch.int64),
+            )
+        else:
+            swa_pages = None
+            swa_slots = None
+            swa_lengths = torch.where(
+                m.lengths > 0,
+                m.starts.clamp(max=self.swa_window) + m.lengths,
+                0,
+            ).int()
+
+        return StepAttentionContext(
+            cos=cos,
+            sin=sin,
+            global_slots=global_slots,
+            global_lengths=global_lengths,
+            swa_slots=swa_slots,
+            swa_pages=swa_pages,
+            swa_lengths=swa_lengths,
         )
 
     def __call__(self, metadata=None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -255,18 +435,61 @@ class PreparedDecoder:
         tokens = m.token_ids.shape[0]
         safe_ids = m.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
         gathered = self.weights.embedding.index_select(0, safe_ids)
-        active = torch.arange(tokens, device=m.token_ids.device) < m.live_counts[0]
-        self.scratch.embedding[:tokens].copy_(torch.where(active[:, None], gathered, gathered.new_zeros(())))
-        hidden = self.embedding_norm(self.scratch.embedding[:tokens])
+        active = self.token_arange[:tokens] < m.live_counts[0]
+        residual = self.scratch.embedding[:tokens]
+        normed = self.scratch.normed[:tokens]
+        residual.copy_(torch.where(active[:, None], gathered, gathered.new_zeros(())))
+        rmsnorm(residual, None, self.rms_norm_eps, residual, centered=False)
+        rmsnorm(residual, self.weights.layers[0].input_norm, self.rms_norm_eps, normed, centered=True)
 
-        for layer in self.layers:
-            layer.self_attn._active_metadata = m
+        step_ctx = self._build_step_context(m, tokens)
+        num_layers = len(self.weights.layers)
+        for index in range(num_layers):
+            layer_w = self.weights.layers[index]
+            attn = self.attentions[index]
+            ffn = self.feedforwards[index]
+
+            attn._active_metadata = m
+            attn._active_step_ctx = step_ctx
             try:
-                hidden = layer(hidden)
+                attn_out, _ = attn(normed)
             finally:
-                layer.self_attn._active_metadata = None
+                attn._active_metadata = None
+                attn._active_step_ctx = None
 
-        sampled = self.norm(hidden[m.sample_indices]).contiguous()
-        self.scratch.hidden[: sampled.shape[0]].copy_(sampled)
-        logits = self.head(self.scratch.hidden[: sampled.shape[0]])
+            fused_postnorm_add_prenorm(
+                attn_out,
+                residual,
+                layer_w.post_attention_norm,
+                layer_w.pre_feedforward_norm,
+                post_eps=self.post_norm_eps,
+                pre_eps=self.rms_norm_eps,
+                residual_out=residual,
+                normed_out=normed,
+                pre_centered=True,
+            )
+
+            mlp_out = ffn(normed)
+            next_pre_w = self.weights.layers[index + 1].input_norm if (index + 1 < num_layers) else None
+            fused_postnorm_add_prenorm(
+                mlp_out,
+                residual,
+                layer_w.post_feedforward_norm,
+                next_pre_w,
+                post_eps=self.post_norm_eps,
+                pre_eps=self.rms_norm_eps,
+                residual_out=residual,
+                normed_out=normed if next_pre_w is not None else None,
+                pre_centered=True,
+            )
+
+        samples = int(m.sample_indices.shape[0])
+        sampled = rmsnorm(
+            residual[m.sample_indices],
+            self.weights.norm,
+            self.rms_norm_eps,
+            self.scratch.hidden[:samples],
+            centered=False,
+        )
+        logits = self.head(sampled)
         return sampled, logits

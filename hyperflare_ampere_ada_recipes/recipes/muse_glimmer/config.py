@@ -15,7 +15,7 @@ from ignition.preparation.quantization import quantized_layers
 
 PAGE_TOKENS = 128
 PREFIX = "model.language_model"
-WEIGHTS_FORMATS = ("int4", "nvfp4")
+WEIGHTS_FORMATS = ("int4", "nvfp4", "exl3")
 
 
 @dataclass(frozen=True)
@@ -101,6 +101,12 @@ class ModelConfig:
             if type(bits) is not int or bits != 4:
                 raise ValueError(f"Muse-Glimmer fractional_q4 requires bits=4, got {bits!r}")
             return cls(text=c, quantization=dict(quant_cfg), weights_format="int4")
+
+        if isinstance(quant_cfg, Mapping) and str(quant_cfg.get("quant_method", "")).strip().lower() == "exl3":
+            codebook = quant_cfg.get("codebook")
+            if codebook is not None and str(codebook).strip().lower() != "mul1":
+                raise ValueError(f"Muse-Glimmer EXL3 requires MUL1 codebook, got {codebook!r}")
+            return cls(text=c, quantization=dict(quant_cfg), weights_format="exl3")
 
         quant = quantized_layers(dict(config))
         expected = {PREFIX + ".embed_tokens": "W4A16_NVFP4", "lm_head": "W4A16_NVFP4"}

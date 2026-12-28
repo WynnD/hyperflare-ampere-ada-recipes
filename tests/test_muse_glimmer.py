@@ -117,13 +117,16 @@ expected_root = Path({str(worktree_root)!r}).resolve()
 assert Path(recipes.__file__).resolve().is_relative_to(expected_root), (
     f'imported recipes from {{recipes.__file__}}, expected under {{expected_root}}'
 )
-assert {{'muse-glimmer-1.5-30b-int4', 'muse-glimmer-1.5-30b-nvfp4'}} <= set(recipes.aliases())
-with contextlib.redirect_stdout(io.StringIO()):
-    for alias in ('muse-glimmer-1.5-30b-int4', 'muse-glimmer-1.5-30b-nvfp4'):
+assert {{'muse-glimmer-1.5-30b-int4', 'muse-glimmer-1.5-30b-nvfp4', 'muse-glimmer-1.5-30b-exl3'}} <= set(recipes.aliases())
+for alias in ('muse-glimmer-1.5-30b-int4', 'muse-glimmer-1.5-30b-nvfp4', 'muse-glimmer-1.5-30b-exl3'):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
         try:
             cli.main(['export', alias, '--help'])
         except SystemExit as exc:
             assert exc.code == 0
+    help_text = buf.getvalue()
+    assert '--kv-cache-dtype' in help_text and '(default: fp8)' in help_text, help_text
 blocked = {{'torch', 'triton', 'flashinfer', 'humming', 'hyperflare_recipes', 'b12x'}}
 assert not (blocked & set(sys.modules)), f'unexpected imports: {{blocked & set(sys.modules)}}'
 """
@@ -264,16 +267,16 @@ def test_planning_fit_and_kv_dtype_guards_across_sm80_sm86_sm89(monkeypatch, tmp
     sm86 = (_gpu(0, capability=(8, 6), total_gib=24, free_gib=23.5),)
     sm80 = (_gpu(0, capability=(8, 0), total_gib=80, free_gib=79.5),)
 
-    # Ada SM89 fits natively on stock ignition ENGINE_CAPABILITIES for both BF16 and FP8 KV.
-    for alias in ("muse-glimmer-1.5-30b-int4", "muse-glimmer-1.5-30b-nvfp4"):
+    # Ada SM89 fits natively on stock ignition ENGINE_CAPABILITIES for both default FP8 and explicit BF16 KV.
+    bf16_params = replace(RECIPE.parameters, kv_cache_dtype=replace(RECIPE.parameters.kv_cache_dtype, dtype="bf16"))
+    for alias in ("muse-glimmer-1.5-30b-int4", "muse-glimmer-1.5-30b-nvfp4", "muse-glimmer-1.5-30b-exl3"):
         resolved = recipe_registry.resolve(alias)
-        bf16_plan = planning.fit(RECIPE, resolved.checkpoint, sm89, parameters=RECIPE.parameters)
+        bf16_plan = planning.fit(RECIPE, resolved.checkpoint, sm89, parameters=bf16_params)
         assert bf16_plan.fits
         assert bf16_plan.headroom_bytes == (384 << 20)
         assert bf16_plan.tokens > 100_000
 
-        fp8_params = replace(RECIPE.parameters, kv_cache_dtype=replace(RECIPE.parameters.kv_cache_dtype, dtype="fp8"))
-        fp8_plan = planning.fit(RECIPE, resolved.checkpoint, sm89, parameters=fp8_params)
+        fp8_plan = planning.fit(RECIPE, resolved.checkpoint, sm89, parameters=RECIPE.parameters)
         assert fp8_plan.fits
         assert fp8_plan.tokens > bf16_plan.tokens
 
@@ -298,14 +301,12 @@ def test_planning_fit_and_kv_dtype_guards_across_sm80_sm86_sm89(monkeypatch, tmp
     assert int4_sm80.fits
     assert int4_sm80.headroom_bytes == planning.HEADROOM_BYTES
 
-    # FP8 KV must fail closed with UsageError on Ampere SM80/SM86 and non-SM8x GPUs.
+    # FP8 KV is supported on Ampere SM80/SM86 and Ada SM89, and fails closed on non-SM8x GPUs.
     fp8_params = replace(
         ampere_recipe.parameters,
         kv_cache_dtype=replace(ampere_recipe.parameters.kv_cache_dtype, dtype="fp8"),
     )
-    sm75 = (_gpu(0, capability=(7, 5), total_gib=16, free_gib=15.5),)
-    sm120 = (_gpu(0, capability=(12, 0), total_gib=96, free_gib=95.5),)
-    for gpus in (sm86, sm80, sm75, sm120):
+    for gpus in (sm86, sm80):
         ctx = ParameterContext(
             recipe=ampere_recipe,
             checkpoint=int4_ckpt,
@@ -314,10 +315,23 @@ def test_planning_fit_and_kv_dtype_guards_across_sm80_sm86_sm89(monkeypatch, tmp
             world_size=1,
             gpus=gpus,
         )
-        with pytest.raises(UsageError, match="requires Ada SM89") as exc_root:
+        fp8_params.validate(ctx)
+        fp8_params.kv_cache_dtype.validate(ctx)
+    sm75 = (_gpu(0, capability=(7, 5), total_gib=16, free_gib=15.5),)
+    sm120 = (_gpu(0, capability=(12, 0), total_gib=96, free_gib=95.5),)
+    for gpus in (sm75, sm120):
+        ctx = ParameterContext(
+            recipe=ampere_recipe,
+            checkpoint=int4_ckpt,
+            root=fp8_params,
+            defaults=ampere_recipe.parameters,
+            world_size=1,
+            gpus=gpus,
+        )
+        with pytest.raises(UsageError, match="SM80/SM86/SM89") as exc_root:
             fp8_params.validate(ctx)
         assert type(exc_root.value) is UsageError
-        with pytest.raises(UsageError, match="requires Ada SM89") as exc_kv:
+        with pytest.raises(UsageError, match="SM80/SM86/SM89") as exc_kv:
             fp8_params.kv_cache_dtype.validate(ctx)
         assert type(exc_kv.value) is UsageError
 
