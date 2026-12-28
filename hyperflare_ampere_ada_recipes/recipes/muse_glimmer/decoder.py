@@ -13,6 +13,7 @@ from ignition.preparation.persistent import persistent_copy
 
 from hyperflare_ampere_ada_recipes.components.exl3 import (
     EXL3TrellisWeight,
+    PairedTrellisProjection,
     TrellisProjection,
 )
 from hyperflare_ampere_ada_recipes.components.flashinfer_attention import (
@@ -168,32 +169,51 @@ class PreparedFeedForward(torch.nn.Module):
                 session=session,
                 name=f"{name_prefix}mlp.gate_up_proj",
             )
+            self.gate_up_paired = None
             self.gate_proj = None
             self.up_proj = None
         else:
             gate_w, up_w = weights.mlp_gate_up
             assert scratch.mlp_gate is not None and scratch.mlp_up is not None
             self.gate_up_fused = None
-            self.gate_proj = resolve_linear(
-                gate_w,
-                source=scratch.normed,
-                output=scratch.mlp_gate,
-                device=device,
-                locks=locks,
-                warmup_tokens=warmup_tokens,
-                session=session,
-                name=f"{name_prefix}mlp.gate_proj",
-            )
-            self.up_proj = resolve_linear(
-                up_w,
-                source=scratch.normed,
-                output=scratch.mlp_up,
-                device=device,
-                locks=locks,
-                warmup_tokens=warmup_tokens,
-                session=session,
-                name=f"{name_prefix}mlp.up_proj",
-            )
+            if (
+                session is not None
+                and isinstance(gate_w, EXL3TrellisWeight)
+                and isinstance(up_w, EXL3TrellisWeight)
+            ):
+                self.gate_up_paired = PairedTrellisProjection(
+                    scratch.normed,
+                    gate_w,
+                    up_w,
+                    scratch.mlp_gate,
+                    scratch.mlp_up,
+                    session=session,
+                    name=f"{name_prefix}mlp.gate_up_proj",
+                )
+                self.gate_proj = None
+                self.up_proj = None
+            else:
+                self.gate_up_paired = None
+                self.gate_proj = resolve_linear(
+                    gate_w,
+                    source=scratch.normed,
+                    output=scratch.mlp_gate,
+                    device=device,
+                    locks=locks,
+                    warmup_tokens=warmup_tokens,
+                    session=session,
+                    name=f"{name_prefix}mlp.gate_proj",
+                )
+                self.up_proj = resolve_linear(
+                    up_w,
+                    source=scratch.normed,
+                    output=scratch.mlp_up,
+                    device=device,
+                    locks=locks,
+                    warmup_tokens=warmup_tokens,
+                    session=session,
+                    name=f"{name_prefix}mlp.up_proj",
+                )
         self.down_proj = resolve_linear(
             weights.mlp_down,
             source=scratch.mlp_act,
@@ -213,6 +233,12 @@ class PreparedFeedForward(torch.nn.Module):
         if self.gate_up_fused is not None:
             projected = self.gate_up_fused(flat, output=self.scratch.mlp_gate_up[:tokens])
             gate, up = projected.chunk(2, dim=-1)
+        elif self.gate_up_paired is not None:
+            gate, up = self.gate_up_paired(
+                flat,
+                output_a=self.scratch.mlp_gate[:tokens],
+                output_b=self.scratch.mlp_up[:tokens],
+            )
         else:
             gate = self.gate_proj(flat, output=self.scratch.mlp_gate[:tokens])
             up = self.up_proj(flat, output=self.scratch.mlp_up[:tokens])

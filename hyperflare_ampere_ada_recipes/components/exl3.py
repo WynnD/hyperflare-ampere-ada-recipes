@@ -1529,6 +1529,335 @@ class TrellisProjection:
         return dst
 
 
+class PairedTrellisProjection:
+    """Prepared CUDA-graph-safe paired EXL3 MUL1 projection for SM80/SM86/SM89.
+
+    Executes two same-input projections ``(weight_a, weight_b)`` in a single
+    ``TrellisMul1PairedSmallMKernel`` launch for ``1 <= M <= 8`` when both
+    weights share ``(in_features, bits, codebook='mul1')`` on SM80/SM86/SM89
+    with contiguous 16-byte-aligned BF16/FP16 outputs. For larger prefill
+    batches or mismatched bitwidths, delegates transparently to two standard
+    ``TrellisProjection`` instances.
+    """
+
+    def __init__(
+        self,
+        source: torch.Tensor,
+        weight_a: EXL3TrellisWeight,
+        weight_b: EXL3TrellisWeight,
+        output_a: torch.Tensor,
+        output_b: torch.Tensor,
+        *,
+        session: PreparationSession,
+        name: str,
+        workspace: ScratchArena | torch.Tensor | None = None,
+    ) -> None:
+        if source.ndim != 2 or output_a.ndim != 2 or output_b.ndim != 2:
+            raise ValueError(
+                f"{name}: PairedTrellisProjection requires 2D source and output tensors"
+            )
+        if (
+            source.shape[1] != weight_a.in_features
+            or source.shape[1] != weight_b.in_features
+            or output_a.shape != (source.shape[0], weight_a.out_features)
+            or output_b.shape != (source.shape[0], weight_b.out_features)
+        ):
+            raise ValueError(
+                f"{name}: shape mismatch source={tuple(source.shape)} "
+                f"weight_a={(weight_a.out_features, weight_a.in_features)} "
+                f"weight_b={(weight_b.out_features, weight_b.in_features)} "
+                f"output_a={tuple(output_a.shape)} output_b={tuple(output_b.shape)}"
+            )
+        if source.dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(
+                f"{name}: PairedTrellisProjection expects BF16 or FP16 source, got {source.dtype}"
+            )
+        if (
+            output_a.device != source.device
+            or output_b.device != source.device
+            or weight_a.device != source.device
+            or weight_b.device != source.device
+        ):
+            raise ValueError(
+                f"{name}: PairedTrellisProjection tensors must share one device"
+            )
+
+        self.name = name
+        self.device = source.device
+        self.tokens = int(source.shape[0])
+        self.in_features = int(weight_a.in_features)
+        self.out_features_a = int(weight_a.out_features)
+        self.out_features_b = int(weight_b.out_features)
+        self.source_dtype = source.dtype
+        self.output_dtype_a = output_a.dtype
+        self.output_dtype_b = output_b.dtype
+        self.weight_a = weight_a
+        self.weight_b = weight_b
+        self.output_a: torch.Tensor | None = output_a
+        self.output_b: torch.Tensor | None = output_b
+        self._output_layout_a: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
+        self._output_layout_b: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
+
+        from b12x.moe._shared.trellis_codebooks import MUL1
+        from .exl3_small_m_gemv import (
+            _MAX_SMALL_M_ROWS,
+            _MUL1_SMALL_M_BITS,
+            _SMALL_M_SUPPORTED_CCS,
+            _SM8X_MAX_SHARED_BYTES,
+            compile_paired_small_m_gemv,
+            small_m_gemv_scratch_elements,
+            small_m_gemv_shared_memory_bytes,
+        )
+
+        props = torch.cuda.get_device_properties(self.device)
+        cc = (int(props.major), int(props.minor))
+        sms = int(props.multi_processor_count)
+        bits_a = _normalize_exl3_bits(weight_a.bits, allowed=EXL3_DENSE_BITS)
+        bits_b = _normalize_exl3_bits(weight_b.bits, allowed=EXL3_DENSE_BITS)
+        same_bits = type(bits_a) is type(bits_b) and bits_a == bits_b
+        bits_supported = same_bits and any(
+            type(v) is type(bits_a) and v == bits_a for v in _MUL1_SMALL_M_BITS
+        )
+        total_n = self.out_features_a + self.out_features_b
+        self._use_paired_small_m = (
+            cc in _SMALL_M_SUPPORTED_CCS
+            and 1 <= self.tokens <= _MAX_SMALL_M_ROWS
+            and bits_supported
+            and str(weight_a.codebook).strip().lower() == MUL1
+            and str(weight_b.codebook).strip().lower() == MUL1
+            and self.in_features > 0
+            and self.out_features_a > 0
+            and self.out_features_b > 0
+            and self.in_features % 128 == 0
+            and self.out_features_a % 128 == 0
+            and self.out_features_b % 128 == 0
+            and output_a.dtype == output_b.dtype
+            and output_a.dtype in (torch.bfloat16, torch.float16)
+            and output_a.is_contiguous()
+            and output_b.is_contiguous()
+            and int(output_a.data_ptr()) % 16 == 0
+            and int(output_b.data_ptr()) % 16 == 0
+            and small_m_gemv_shared_memory_bytes(
+                m_rows=self.tokens,
+                size_k=self.in_features,
+                size_n=total_n,
+                bits=bits_a,
+                sm_count=sms,
+            )
+            <= _SM8X_MAX_SHARED_BYTES
+        )
+
+        self._proj_a: TrellisProjection | None = None
+        self._proj_b: TrellisProjection | None = None
+        self._pool: _TrellisStreamPool | None = None
+        self._paired_compiled = None
+        self._small_m_partials: torch.Tensor | None = None
+        self._small_m_counters: torch.Tensor | None = None
+
+        if self._use_paired_small_m:
+            state = _session_state(session)
+            self._pool = state.trellis_pool(self.device, workspace)
+            in_dtype_name = (
+                "bfloat16" if self.source_dtype == torch.bfloat16 else "float16"
+            )
+            out_dtype_name = (
+                "bfloat16" if self.output_dtype_a == torch.bfloat16 else "float16"
+            )
+            req_partials = small_m_gemv_scratch_elements(
+                m_rows=self.tokens,
+                size_k=self.in_features,
+                size_n=total_n,
+                bits=bits_a,
+                sm_count=sms,
+            )
+            req_counters = total_n // 128
+            self._pool.reserve(
+                0,
+                0,
+                0,
+                small_m_partials_elems=req_partials,
+                small_m_counters_elems=req_counters,
+            )
+            self._paired_compiled = compile_paired_small_m_gemv(
+                self.tokens,
+                self.in_features,
+                self.out_features_a,
+                self.out_features_b,
+                bits_a,
+                in_dtype_name,
+                out_dtype_name,
+                sms,
+                _device_index(self.device),
+            )
+            register_finalizer(session, self._finalize)
+        else:
+            self._proj_a = TrellisProjection(
+                source,
+                weight_a,
+                output_a,
+                session=session,
+                name=f"{name}.a",
+                workspace=workspace,
+            )
+            self._proj_b = TrellisProjection(
+                source,
+                weight_b,
+                output_b,
+                session=session,
+                name=f"{name}.b",
+                workspace=workspace,
+            )
+
+    def _bind_views(self) -> None:
+        assert self._pool is not None
+        assert (
+            self._pool.small_m_partials is not None
+            and self._pool.small_m_counters is not None
+        )
+        self._small_m_partials = self._pool.small_m_partials
+        self._small_m_counters = self._pool.small_m_counters
+
+    def _views_stale(self) -> bool:
+        assert self._pool is not None
+        if (
+            self._small_m_partials is None
+            or self._pool.small_m_partials is None
+            or self._small_m_counters is None
+            or self._pool.small_m_counters is None
+        ):
+            return True
+        if (
+            self._small_m_partials.untyped_storage().data_ptr()
+            != self._pool.small_m_partials.untyped_storage().data_ptr()
+        ):
+            return True
+        if (
+            self._small_m_counters.untyped_storage().data_ptr()
+            != self._pool.small_m_counters.untyped_storage().data_ptr()
+        ):
+            return True
+        return False
+
+    def _finalize(self) -> None:
+        if not self._use_paired_small_m:
+            assert self._proj_a is not None and self._proj_b is not None
+            self._proj_a._finalize()
+            self._proj_b._finalize()
+            return
+        assert self._pool is not None
+        self._pool.ensure_allocated()
+        self._bind_views()
+
+    def functional(
+        self, *, session: PreparationSession, release_weight: bool = False
+    ) -> PairedTrellisProjection:
+        if not self._use_paired_small_m:
+            assert self._proj_a is not None and self._proj_b is not None
+            self._proj_a.functional(session=session, release_weight=release_weight)
+            self._proj_b.functional(session=session, release_weight=release_weight)
+        if self.output_a is not None:
+            self._output_layout_a = (
+                tuple(self.output_a.shape),
+                self.output_a.stride(),
+                self.output_a.dtype,
+            )
+            self.output_a = None
+        if self.output_b is not None:
+            self._output_layout_b = (
+                tuple(self.output_b.shape),
+                self.output_b.stride(),
+                self.output_b.dtype,
+            )
+            self.output_b = None
+        return self
+
+    def __call__(
+        self,
+        source: torch.Tensor,
+        output_a: torch.Tensor | None = None,
+        output_b: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self._use_paired_small_m:
+            assert self._proj_a is not None and self._proj_b is not None
+            out_a = self._proj_a(source, output=output_a)
+            out_b = self._proj_b(source, output=output_b)
+            return out_a, out_b
+
+        if (
+            source.ndim != 2
+            or tuple(source.shape) != (self.tokens, self.in_features)
+            or source.dtype != self.source_dtype
+            or source.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: PairedTrellisProjection expects {self.source_dtype} "
+                f"{(self.tokens, self.in_features)} source on {self.device}, "
+                f"got {source.dtype} {tuple(source.shape)} on {source.device}"
+            )
+        if self._views_stale():
+            self._finalize()
+
+        if self.output_a is None:
+            assert self._output_layout_a is not None
+            sa, sta, da = self._output_layout_a
+            dst_a = (
+                torch.empty_strided(sa, sta, dtype=da, device=self.device)
+                if output_a is None
+                else output_a
+            )
+        else:
+            dst_a = self.output_a if output_a is None else output_a
+
+        if self.output_b is None:
+            assert self._output_layout_b is not None
+            sb, stb, db = self._output_layout_b
+            dst_b = (
+                torch.empty_strided(sb, stb, dtype=db, device=self.device)
+                if output_b is None
+                else output_b
+            )
+        else:
+            dst_b = self.output_b if output_b is None else output_b
+
+        for label, dst, out_n, out_dt in (
+            ("output_a", dst_a, self.out_features_a, self.output_dtype_a),
+            ("output_b", dst_b, self.out_features_b, self.output_dtype_b),
+        ):
+            if (
+                dst.ndim != 2
+                or tuple(dst.shape) != (self.tokens, out_n)
+                or dst.dtype != out_dt
+                or dst.device != self.device
+                or not dst.is_contiguous()
+                or int(dst.data_ptr()) % 16 != 0
+            ):
+                raise ValueError(
+                    f"{self.name}: PairedTrellisProjection expects contiguous 16-byte-aligned "
+                    f"{out_dt} {(self.tokens, out_n)} {label} on {self.device}"
+                )
+
+        if not source.is_contiguous():
+            source = source.contiguous()
+
+        from .exl3_small_m_gemv import run_paired_small_m_gemv
+
+        assert (
+            self._paired_compiled is not None
+            and self._small_m_partials is not None
+            and self._small_m_counters is not None
+        )
+        return run_paired_small_m_gemv(
+            source,
+            self.weight_a,
+            self.weight_b,
+            compiled=self._paired_compiled,
+            partials=self._small_m_partials,
+            counters=self._small_m_counters,
+            output_a=dst_a,
+            output_b=dst_b,
+        )
+
+
 # ---------------------------------------------------------------------------
 # 2. EXL3 4-bit Row-Table Embedding Weight + Prepared Lookup
 # ---------------------------------------------------------------------------
@@ -3371,6 +3700,7 @@ __all__ = [
     "EXL3MixedRateRoutedExpertsWeight",
     "EXL3RoutedExpertsWeight",
     "EXL3TrellisWeight",
+    "PairedTrellisProjection",
     "PreparedEXL3Embedding",
     "PreparedEXL3MixedRateRoutedExperts",
     "PreparedEXL3RoutedExperts",
