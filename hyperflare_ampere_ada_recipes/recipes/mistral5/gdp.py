@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING
+from weakref import ref
 
 import torch
 from b12x.preparation import PreparationSession, PreparedCall
@@ -294,7 +295,78 @@ def _prepare_short_conv_binding(
             owners=prime_owners(workspace, scratch, binding),
         )
 
-    declare(session, (plan.request(name=name, prepare_call=prepare_call),))
+    # Standalone sessions can prime several candidates before restoring any of
+    # them. Share their original history without keeping it on the declaration.
+    saved_history = None
+
+    def build_inputs():
+        nonlocal saved_history
+        query = plan.query
+        tokens, sequences = query.max_tokens, query.max_seqs
+        live = min(tokens, sequences)
+        if live >= query.max_state_slots:
+            raise ValueError("short convolution benchmark needs a null slot and one slot per live sequence")
+        width, extra = divmod(tokens, live)
+        if query.mode == "decode" and width + bool(extra) > 1 + query.max_speculative_tokens:
+            raise ValueError("short convolution benchmark exceeds the decode width")
+        offsets = [i * width + min(i, extra) for i in range(live + 1)]
+        offsets.extend([tokens] * (sequences - live))
+
+        # The pool spans a virtual reservation. Only the request rows are
+        # needed here. Cloning the full strided history can read unmapped pages.
+        history = args["conv_state"][1 : live + 1]
+        saved = saved_history() if saved_history is not None else None
+        if saved is None:
+            saved = history.clone(memory_format=torch.contiguous_format)
+            saved_history = ref(saved)
+
+        x = args["x"]
+        generator = torch.Generator(device="cpu").manual_seed(104729)
+
+        def sample(tensor):
+            return torch.randn(tensor.shape, generator=generator, device="cpu").mul_(0.1).to(tensor)
+
+        inputs = dict(
+            x=torch.empty_strided(x.shape, x.stride(), dtype=x.dtype, device=x.device),
+            conv_weight=args["conv_weight"],
+            conv_state=args["conv_state"],
+            out=torch.zeros_like(args["out"]),
+            query_start_loc=args["query_start_loc"].new_tensor(offsets),
+            state_slot_ids=args["state_slot_ids"].new_tensor([*range(1, live + 1)] + [-1] * (sequences - live)),
+            state_is_fresh=torch.zeros_like(args["state_is_fresh"]),
+            num_accepted_tokens=torch.ones_like(args["num_accepted_tokens"]),
+            num_seqs=args["num_seqs"].new_tensor([live]),
+            num_tokens=args["num_tokens"].new_tensor([tokens]),
+        )
+
+        source, initial = sample(x), sample(history)
+
+        def reset():
+            history.copy_(initial)
+            inputs["out"].zero_()
+
+        def produce(fresh=False):
+            inputs["x"].copy_(source)
+            inputs["state_is_fresh"][:live].fill_(fresh)
+
+        producers = (produce, lambda: produce(True)) if query.mode == "prefill" else (produce,)
+        return inputs, producers, reset, lambda: history.copy_(saved)
+
+    def benchmark_call(prepared):
+        inputs, producers, reset, restore = benchmark_resource(session, ("mistral5_short_conv", name), build_inputs)
+        scratch = planned_scratch(plan.scratch_specs(), workspace)
+        binding = prepared.bind(scratch=scratch, plan=plan, **inputs)
+        return PreparedCall(
+            run=lambda: prepared.run(binding),
+            output=inputs["out"],
+            produce=producers[0],
+            benchmark_producers=producers,
+            reset=reset,
+            restore=restore,
+            owners=(inputs, scratch, binding),
+        )
+
+    declare(session, (plan.request(name=name, prepare_call=prepare_call, benchmark_call=benchmark_call),))
 
     def finalize() -> None:
         scratch = planned_scratch(plan.scratch_specs(), workspace)
