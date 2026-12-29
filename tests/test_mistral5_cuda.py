@@ -362,14 +362,37 @@ def _routed_experts_ref(hidden, experts_list, topk_ids, topk_weights, clamp_scal
     return out
 
 
-@pytest.mark.parametrize("t_rows", [1, 4, 16])
-def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
+def _check_routed_parity(op, inputs, pristine, output, experts, clamp_scale, h128):
+    import torch
+
+    # W4A16 can finalize lazily and zero its bound inputs during warmup.
+    op(*inputs)
+    for dst, src in zip(inputs, pristine, strict=True):
+        dst.copy_(src)
+    output.fill_(float("nan"))
+    op(*inputs)
+    hidden, ids, weights = pristine
+    expected = _routed_experts_ref(hidden, experts, ids, weights, clamp_scale, h128)
+    active = (ids >= 0).any(dim=1)
+    assert active.any()
+    assert torch.isfinite(output).all()
+    assert (output[active] != 0).any(dim=1).all()
+    assert (output[~active] == 0).all()
+    torch.testing.assert_close(output.float(), expected, atol=1e-1, rtol=1e-1)
+
+
+@pytest.mark.parametrize(
+    ("t_rows", "layout"),
+    [(1, "mixed"), (4, "mixed"), (16, "mixed"), (16, "packed"), (16, "uniform")],
+)
+def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows, layout):
     device = _require_sm8x_cuda()
     import torch
     from hyperflare_ampere_ada_recipes.components.exl3 import (
         EXL3MixedRateRoutedExpertsWeight,
         EXL3RoutedExpertsWeight,
         PreparedEXL3MixedRateRoutedExperts,
+        PreparedEXL3RoutedExperts,
         release_exl3_session_state,
     )
     from hyperflare_ampere_ada_recipes.components.exl3_small_m_moe import (
@@ -391,6 +414,10 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
         (1.5, 2, [1]),
         (2, 2, [2]),
     ]
+    if layout == "packed":
+        bucket_specs = [(3, 3, [0, 3]), (3.5, 3.5, [1, 2])]
+    elif layout == "uniform":
+        bucket_specs = [(3, 3, [0, 1, 2, 3])]
     num_experts = 4
     packed_w1_suh = torch.empty((num_experts, h_dim), dtype=torch.float16, device=device)
     packed_w1_svh = torch.empty((num_experts, inter_dim), dtype=torch.float16, device=device)
@@ -506,9 +533,11 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
         )
         torch.testing.assert_close(out_b0.float(), b0_ref, atol=8e-2, rtol=8e-2)
 
-    # Full PreparedEXL3MixedRateRoutedExperts check for T=1, 4, 16 (including K=1 chunked fallback at T=16).
+    # At 16 rows exercise both W4A16 dispatchers and the 1-bit fallback.
     from ignition.preparation.tuning import RecordedPreparationSession
 
+    inputs = (hidden, topk_ids, topk_weights)
+    pristine = tuple(t.clone() for t in inputs)
     out_mixed = torch.empty((t_rows, h_dim), dtype=torch.bfloat16, device=device)
     with RecordedPreparationSession(
         device=device,
@@ -517,9 +546,10 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
         numerical_policy="default",
         autotune_effort="off",
     ) as session:
-        op = PreparedEXL3MixedRateRoutedExperts(
+        dispatcher = PreparedEXL3RoutedExperts if layout == "uniform" else PreparedEXL3MixedRateRoutedExperts
+        op = dispatcher(
             hidden,
-            mixed_weights,
+            buckets[0] if layout == "uniform" else mixed_weights,
             topk_ids,
             topk_weights,
             out_mixed,
@@ -528,11 +558,11 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
         )
         if getattr(session, "_requests", None):
             session.tune()
-        op(hidden, topk_ids, topk_weights)
-        ref_mixed = _routed_experts_ref(hidden, experts_ref, topk_ids, topk_weights, clamp_scale, h128)
-        torch.testing.assert_close(out_mixed.float(), ref_mixed, atol=1e-1, rtol=1e-1)
-        if t_rows > 1:
-            assert torch.all(out_mixed[-1] == 0)
+        if layout == "packed":
+            assert op._hoist_hadamard
+        elif layout == "uniform":
+            assert not op._use_small_m
+        _check_routed_parity(op, inputs, pristine, out_mixed, experts_ref, clamp_scale, h128)
         release_exl3_session_state(session)
 
 
@@ -1190,6 +1220,8 @@ def test_mixed_rate_k1_large_prefill_chunking_fp32_accum_and_disposable_pools_cu
     ids_list.append([-1, -1])
     topk_ids = torch.tensor(ids_list, dtype=torch.int32, device=device)
     topk_weights = torch.full((t_rows, top_k), 0.5, dtype=torch.float32, device=device)
+    inputs = (hidden, topk_ids, topk_weights)
+    pristine = tuple(t.clone() for t in inputs)
     out_mixed = torch.empty((t_rows, h_dim), dtype=torch.bfloat16, device=device)
 
     dense_w = _make_random_exl3_weight(h_dim, h_dim, 2, device, generator=gen)
@@ -1222,10 +1254,7 @@ def test_mixed_rate_k1_large_prefill_chunking_fp32_accum_and_disposable_pools_cu
         assert op._needs_fp32_bucket_accum
 
         proj(hidden)
-        op(hidden, topk_ids, topk_weights)
-        ref_mixed = _routed_experts_ref(hidden, experts_ref, topk_ids, topk_weights, clamp_scale, h128)
-        torch.testing.assert_close(out_mixed.float(), ref_mixed, atol=1e-1, rtol=1e-1)
-        assert torch.all(out_mixed[-1] == 0)
+        _check_routed_parity(op, inputs, pristine, out_mixed, experts_ref, clamp_scale, h128)
 
         # Verify exl3_disposable_tensors collects all disposable pool buffers and excludes constant ones_w.
         disposable = exl3_disposable_tensors(session)
