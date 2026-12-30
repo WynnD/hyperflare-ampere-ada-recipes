@@ -403,6 +403,64 @@ def test_offline_qwen38_rank_costs_exact_layout_and_planning_fit():
     assert plan_sm86.world_size == 1 and plan_sm86.pages > 0
 
 
+def test_offline_qwen38_dynamic_lru_high_bpw_planning_fit():
+    from ignition.planning import Gpu, fit
+
+    from hyperflare_ampere_ada_recipes.recipes.qwen38.recipe import RECIPE, Qwen38Parameters
+
+    ckpt_2bpw = replace(
+        RECIPE.checkpoints[0],
+        device_bytes=35_530_119_168,
+        draft_bytes=662_826_496,
+        stored_bytes=63_603_253_924,
+    )
+    rtx3090 = Gpu(0, "RTX 3090", "gpu-3090", 24 << 30, 23 << 30, (8, 6))
+    ctx = ParameterContext(gpus=(rtx3090,), checkpoint=ckpt_2bpw)
+
+    params_2bpw = Qwen38Parameters(
+        int8_kv=True,
+        exl3_dynamic_lru_capacity=224,
+        prefill_chunk=2048,
+        max_concurrency=2,
+    )
+    adjusted = params_2bpw.adjust_weights_bytes(ckpt_2bpw.device_bytes, ctx)
+    old_1bit_adjusted = 35_530_119_168 - 46 * 288 * 3 * (2560 * 640 // 8)
+    assert adjusted < 20 << 30
+    assert (17 << 30) <= adjusted < (18 << 30)
+    assert adjusted == 18_448_517_040
+    assert adjusted < old_1bit_adjusted
+
+    for int8_kv in (True, False):
+        params = Qwen38Parameters(
+            int8_kv=int8_kv,
+            exl3_dynamic_lru_capacity=224,
+            prefill_chunk=2048,
+            max_concurrency=2,
+        )
+        plan = fit(RECIPE, ckpt_2bpw, (rtx3090,), parameters=params)
+        assert plan.world_size == 1 and plan.pages > 0
+
+    no_mtp_params = Qwen38Parameters(
+        int8_kv=True,
+        exl3_dynamic_lru_capacity=224,
+        prefill_chunk=2048,
+        max_concurrency=2,
+        speculation=SpeculationParameters(
+            draft_tokens=0, max_draft_tokens=7, token_capacity=64
+        ),
+    )
+    with_mtp_params = replace(
+        no_mtp_params,
+        speculation=SpeculationParameters(
+            draft_tokens=5, max_draft_tokens=7, token_capacity=64
+        ),
+    )
+    adjusted_no_mtp = no_mtp_params.adjust_weights_bytes(ckpt_2bpw.device_bytes, ctx)
+    adjusted_with_mtp = with_mtp_params.adjust_weights_bytes(ckpt_2bpw.device_bytes, ctx)
+    assert adjusted_no_mtp < adjusted_with_mtp
+    assert adjusted_with_mtp - adjusted_no_mtp == ckpt_2bpw.draft_bytes
+
+
 def test_offline_qwen38_contract_template_and_decoder_inputs():
     torch = pytest.importorskip("torch")
     from ignition.preparation.execution import GraphSignature

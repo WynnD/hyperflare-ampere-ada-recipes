@@ -70,6 +70,9 @@ _EXL3_132_DEVICE_BYTES = 24_819_181_568
 _EXL3_132_MAPPED_HOST_BYTES = 1_271_398_400
 _EXL3_132_DRAFT_BYTES = 662_826_496
 
+# Approximate resident non-routed device weights (5.0 bpw dense backbone + lm_head + BF16 norms/routers/HC/shared experts).
+_EXL3_NON_ROUTED_DEVICE_BYTES = 4_500_000_000
+
 # Static scratch, workspace, and CUDA graph overhead for TP=1 SM8x EXL3 Qwen3.8-Flash-Next.
 _EXL3_GRAPH_BASE_BYTES = 256 << 20
 _EXL3_PREFILL_TOKEN_SCRATCH_BYTES = 524_288
@@ -350,21 +353,36 @@ class Qwen38Parameters(RecipeParameters):
             and context.checkpoint.draft_bytes > 0
         ):
             weights_bytes = max(1, weights_bytes - context.checkpoint.draft_bytes)
-        offloaded = 0
+        g = QWEN38_GEOMETRY
+        est_layers = max(1, g.num_hidden_layers - 2)
         if self.exl3_host_cold_experts > 0:
-            offloaded = self.exl3_host_cold_experts
-        elif 0 < self.exl3_dynamic_lru_capacity < 512:
-            offloaded = 512 - self.exl3_dynamic_lru_capacity
-        if offloaded > 0:
-            g = QWEN38_GEOMETRY
-            est_layers = max(1, g.num_hidden_layers - 2)
             cold_trellis_bytes = (
+                est_layers
+                * self.exl3_host_cold_experts
+                * 3
+                * (g.hidden_size * g.moe_intermediate_size // 8)
+            )
+            weights_bytes = max(1, weights_bytes - cold_trellis_bytes)
+        elif 0 < self.exl3_dynamic_lru_capacity < g.num_experts:
+            offloaded = g.num_experts - self.exl3_dynamic_lru_capacity
+            cold_1bit_bytes = (
                 est_layers
                 * offloaded
                 * 3
                 * (g.hidden_size * g.moe_intermediate_size // 8)
             )
-            weights_bytes = max(1, weights_bytes - cold_trellis_bytes)
+            draft_active = (
+                context.checkpoint.draft_bytes
+                if (
+                    context.checkpoint is not None
+                    and context.checkpoint.draft_bytes > 0
+                    and (self.speculation is None or self.speculation.draft_tokens > 0)
+                )
+                else 0
+            )
+            routed_pool_est = max(0, weights_bytes - draft_active - _EXL3_NON_ROUTED_DEVICE_BYTES)
+            proportional_bytes = int(routed_pool_est * (offloaded / g.num_experts))
+            weights_bytes = max(1, weights_bytes - max(cold_1bit_bytes, proportional_bytes))
         return weights_bytes
 
     def manifest_parameters(self, context: ParameterContext):
