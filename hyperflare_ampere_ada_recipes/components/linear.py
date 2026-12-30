@@ -552,3 +552,340 @@ def prepare_linear(
         f"unsupported linear weight type {type(weight).__name__}; expected torch.Tensor, "
         "DenseLinearWeight, or HummingLinearWeight"
     )
+
+
+@weight_container(("parts",))
+@dataclass(frozen=True)
+class GroupedLinearWeights:
+    """Concatenated linear projection stored as separate part weights with output widths."""
+
+    parts: tuple[Any, ...]
+    widths: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not self.parts or len(self.parts) != len(self.widths):
+            raise ValueError("GroupedLinearWeights requires non-empty matching parts and widths")
+        if any(type(w) is not int or w <= 0 for w in self.widths):
+            raise ValueError(f"GroupedLinearWeights widths must be positive ints, got {self.widths!r}")
+
+    @property
+    def out_features(self) -> int:
+        return sum(self.widths)
+
+    @property
+    def in_features(self) -> int:
+        first = self.parts[0]
+        if isinstance(first, torch.Tensor):
+            return int(first.shape[1])
+        return int(first.in_features)
+
+
+class UnquantizedProjection:
+    """CUDA-graph-safe BF16/FP32 unquantized projection backed by cuBLAS ``torch.mm``."""
+
+    def __init__(
+        self,
+        source: torch.Tensor,
+        weight: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        session: Any,
+        name: str,
+        bias: torch.Tensor | None = None,
+        alpha: float = 1.0,
+    ) -> None:
+        del session, name
+        if any(t.dtype not in (torch.bfloat16, torch.float32) for t in (source, weight, output)):
+            raise TypeError("unquantized projections require BF16 or FP32 operands")
+        if output.ndim < 2 or output.stride(-1) != 1:
+            raise ValueError("unquantized projection output must be at least 2D with unit inner stride")
+        try:
+            output.view(-1, output.shape[-1])
+        except RuntimeError as exc:
+            raise ValueError(
+                "unquantized projection output leading dimensions must be view-flattenable into 2D"
+            ) from exc
+        self.alpha = float(alpha)
+        self._device = source.device
+        self.weight = weight
+        self.bias = bias
+        self.output: torch.Tensor | None = output
+        self._output_shape = tuple(output.shape)
+        self._output_stride = tuple(output.stride())
+        self._output_dtype = output.dtype
+
+    def functional(self, *, session: Any) -> UnquantizedProjection:
+        del session
+        self.output = None
+        return self
+
+    def __call__(
+        self,
+        source: torch.Tensor,
+        *,
+        output: torch.Tensor | None = None,
+        encoded_bases=None,
+    ) -> torch.Tensor:
+        del encoded_bases
+        dst = output
+        if dst is None:
+            dst = (
+                self.output
+                if self.output is not None
+                else torch.empty_strided(
+                    self._output_shape,
+                    self._output_stride,
+                    dtype=self._output_dtype,
+                    device=source.device,
+                )
+            )
+        if dst.ndim < 2 or dst.stride(-1) != 1:
+            raise ValueError("unquantized projection output must be at least 2D with unit inner stride")
+        try:
+            dst2d = dst.view(-1, dst.shape[-1])
+        except RuntimeError as exc:
+            raise ValueError(
+                "unquantized projection output leading dimensions must be view-flattenable into 2D"
+            ) from exc
+        src2d = source.reshape(-1, source.shape[-1])
+        with torch.no_grad():
+            if self.bias is not None:
+                torch.addmm(self.bias, src2d, self.weight.t(), alpha=self.alpha, out=dst2d)
+            elif self.alpha == 1.0:
+                torch.mm(src2d, self.weight.t(), out=dst2d)
+            else:
+                torch.mm(src2d, self.weight.t(), out=dst2d)
+                dst2d.mul_(self.alpha)
+        return dst
+
+
+class _PairedSeparateProjection:
+    """Fallback paired projection executing two independent prepared projections."""
+
+    def __init__(self, proj_a: Any, proj_b: Any) -> None:
+        self.proj_a = proj_a
+        self.proj_b = proj_b
+
+    def functional(self, *, session: Any) -> _PairedSeparateProjection:
+        self.proj_a.functional(session=session)
+        self.proj_b.functional(session=session)
+        return self
+
+    def __call__(
+        self,
+        source: torch.Tensor,
+        *,
+        output_a: torch.Tensor | None = None,
+        output_b: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        out_a = self.proj_a(source, output=output_a)
+        out_b = self.proj_b(source, output=output_b)
+        return out_a, out_b
+
+
+class _GroupedProjection:
+    """Grouped projection writing each part into its output column slice."""
+
+    def __init__(
+        self,
+        source: torch.Tensor,
+        weight: GroupedLinearWeights,
+        output: torch.Tensor,
+        *,
+        session: Any,
+        name: str,
+        workspace: Any = None,
+    ) -> None:
+        from .exl3 import EXL3TrellisWeight, PairedTrellisProjection, get_paired_staging
+
+        self.widths = weight.widths
+        self.output: torch.Tensor | None = output
+        self._output_shape = tuple(output.shape)
+        self._output_dtype = output.dtype
+        self._device = source.device
+        self._session = session
+        self._workspace = workspace
+        self._paired: PairedTrellisProjection | None = None
+        self._paired_direct_slice: bool = False
+        self._paired_parts_idx: tuple[int, int] | None = None
+        self.parts: list[tuple[int, int, Any]] = []
+
+        # Fuse two leading same-bitrate EXL3 parts only when the small-M paired kernel applies (rows <= 16).
+        rows = int(source.shape[0])
+        if (
+            1 <= rows <= 16
+            and len(weight.parts) == 2
+            and isinstance(weight.parts[0], EXL3TrellisWeight)
+            and isinstance(weight.parts[1], EXL3TrellisWeight)
+            and weight.parts[0].bits == weight.parts[1].bits
+        ):
+            w0, w1 = weight.widths
+            can_direct_slice = (
+                rows == 1
+                and output.is_contiguous()
+                and int(output.data_ptr()) % 16 == 0
+                and (w0 * output.element_size()) % 16 == 0
+            )
+            self._paired_direct_slice = can_direct_slice
+            if can_direct_slice:
+                out_a = output[:, :w0]
+                out_b = output[:, w0 : w0 + w1]
+            else:
+                out_a, out_b = get_paired_staging(
+                    session,
+                    output.device,
+                    output.dtype,
+                    rows,
+                    w0,
+                    w1,
+                    workspace=workspace,
+                )
+            self._paired = PairedTrellisProjection(
+                source,
+                weight.parts[0],
+                weight.parts[1],
+                out_a,
+                out_b,
+                session=session,
+                name=f"{name}.paired",
+                workspace=workspace,
+            )
+            self._paired_parts_idx = (0, 1)
+            return
+
+        offset = 0
+        for idx, (part_w, width) in enumerate(zip(weight.parts, weight.widths, strict=True)):
+            col_slice = output[:, offset : offset + width]
+            proj = prepare_projection(
+                source,
+                part_w,
+                col_slice,
+                session=session,
+                name=f"{name}.part{idx}",
+                workspace=workspace,
+            )
+            self.parts.append((offset, offset + width, proj))
+            offset += width
+
+    def functional(self, *, session: Any) -> _GroupedProjection:
+        if self._paired is not None:
+            self._paired.functional(session=session)
+        for _, _, proj in self.parts:
+            proj.functional(session=session)
+        self.output = None
+        return self
+
+    def __call__(
+        self,
+        source: torch.Tensor,
+        *,
+        output: torch.Tensor | None = None,
+        encoded_bases=None,
+    ) -> torch.Tensor:
+        del encoded_bases
+        dst = output
+        if dst is None:
+            dst = (
+                self.output
+                if self.output is not None
+                else torch.empty(self._output_shape, dtype=self._output_dtype, device=source.device)
+            )
+        if self._paired is not None:
+            w0, w1 = self.widths
+            if self._paired_direct_slice:
+                self._paired(source, output_a=dst[:, :w0], output_b=dst[:, w0 : w0 + w1])
+            else:
+                from .exl3 import get_paired_staging
+
+                buf_a, buf_b = get_paired_staging(
+                    self._session,
+                    dst.device,
+                    dst.dtype,
+                    int(source.shape[0]),
+                    w0,
+                    w1,
+                    workspace=self._workspace,
+                )
+                out_a, out_b = self._paired(source, output_a=buf_a, output_b=buf_b)
+                dst[:, :w0].copy_(out_a)
+                dst[:, w0 : w0 + w1].copy_(out_b)
+            return dst
+        for start, end, proj in self.parts:
+            proj(source, output=dst[:, start:end])
+        return dst
+
+
+def prepare_paired_projection(
+    source: torch.Tensor,
+    weight_a: Any,
+    weight_b: Any,
+    output_a: torch.Tensor,
+    output_b: torch.Tensor,
+    *,
+    session: Any,
+    name: str,
+    workspace: Any = None,
+) -> Any:
+    """Prepare two projections sharing ``source`` into disjoint contiguous outputs.
+
+    Uses ``PairedTrellisProjection`` when both weights are ``EXL3TrellisWeight``
+    and falls back to two independent projections otherwise.
+    """
+    from .exl3 import EXL3TrellisWeight, PairedTrellisProjection
+
+    if isinstance(weight_a, EXL3TrellisWeight) and isinstance(weight_b, EXL3TrellisWeight):
+        return PairedTrellisProjection(
+            source,
+            weight_a,
+            weight_b,
+            output_a,
+            output_b,
+            session=session,
+            name=name,
+            workspace=workspace,
+        )
+    proj_a = prepare_projection(
+        source, weight_a, output_a, session=session, name=f"{name}.a", workspace=workspace
+    )
+    proj_b = prepare_projection(
+        source, weight_b, output_b, session=session, name=f"{name}.b", workspace=workspace
+    )
+    return _PairedSeparateProjection(proj_a, proj_b)
+
+
+def prepare_projection(
+    source: torch.Tensor,
+    weight: Any,
+    output: torch.Tensor,
+    *,
+    session: Any,
+    name: str,
+    workspace: Any = None,
+    bias: torch.Tensor | None = None,
+    alpha: float = 1.0,
+    activation_mode: str = "auto",
+) -> Any:
+    """Prepare an EXL3, grouped, or unquantized BF16/FP32 projection for SM80/SM86/SM89."""
+    del activation_mode
+    from .exl3 import EXL3TrellisWeight, TrellisProjection
+
+    if isinstance(weight, EXL3TrellisWeight):
+        if bias is not None or alpha != 1.0:
+            raise ValueError("EXL3 TrellisProjection does not support bias or non-unit alpha")
+        return TrellisProjection(
+            source, weight, output, session=session, name=name, workspace=workspace
+        )
+    if isinstance(weight, GroupedLinearWeights):
+        if bias is not None or alpha != 1.0:
+            raise ValueError("GroupedLinearWeights does not support bias or non-unit alpha")
+        return _GroupedProjection(
+            source, weight, output, session=session, name=name, workspace=workspace
+        )
+    if isinstance(weight, torch.Tensor):
+        return UnquantizedProjection(
+            source, weight, output, session=session, name=name, bias=bias, alpha=alpha
+        )
+    raise TypeError(
+        f"unsupported projection weight type {type(weight).__name__}; expected EXL3TrellisWeight, "
+        "GroupedLinearWeights, or torch.Tensor"
+    )
