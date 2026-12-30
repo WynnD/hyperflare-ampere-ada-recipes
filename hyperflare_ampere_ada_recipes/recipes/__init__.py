@@ -14,11 +14,12 @@ from ignition.registry import (
 
 from .mistral5 import RECIPE as MISTRAL5_RECIPE
 from .muse_glimmer.recipe import RECIPE as MUSE_GLIMMER_RECIPE
+from .qwen38 import RECIPE as QWEN38_RECIPE
 
 
 def recipes() -> tuple[Recipe, ...]:
     """Return registered Ampere/Ada model recipes."""
-    return (MUSE_GLIMMER_RECIPE, MISTRAL5_RECIPE)
+    return (MUSE_GLIMMER_RECIPE, MISTRAL5_RECIPE, QWEN38_RECIPE)
 
 
 def aliases() -> tuple[str, ...]:
