@@ -678,3 +678,132 @@ def test_offline_qwen38_slice_draft_probabilities_contiguous():
         slice_draft_probabilities(backing, 8, 6)
     with pytest.raises(ValueError):
         slice_draft_probabilities(backing.transpose(0, 1), 1, 2)
+
+
+def test_offline_recurrent_and_hc_benchmark_producers():
+    torch = pytest.importorskip("torch")
+    from hyperflare_ampere_ada_recipes.components.hyperconnection import (
+        _HyperconnectionBenchmarkInputs,
+    )
+    from hyperflare_ampere_ada_recipes.components.recurrent import (
+        BenchmarkStateArena,
+        RecurrentBenchmarkInputs,
+        _benchmark_state_key,
+    )
+    from hyperflare_ampere_ada_recipes.recipes.qwen38.state import HybridStatePool
+
+    pool = HybridStatePool.allocate(8, torch.device("cpu"), speculative_tokens=7)
+    assert _benchmark_state_key(pool.gdn[0].convolution) == _benchmark_state_key(
+        pool.gdn[0].recurrent
+    )
+    arena = BenchmarkStateArena(
+        pool.gdn[0].recurrent, storage=pool.backing, backed_slots=5
+    )
+    assert arena.allocated_nbytes == 0
+    assert arena.borrowed_nbytes == pool.backing.nbytes
+
+    q_dim = 16 * 128
+    value_dim = 48 * 128
+    qkv = torch.zeros(
+        (64, 2 * q_dim + value_dim), dtype=torch.bfloat16
+    )
+    q = qkv[:, :q_dim].view(64, 16, 128)
+    k = qkv[:, q_dim : 2 * q_dim].view(64, 16, 128)
+    v = qkv[:, 2 * q_dim :].view(64, 48, 128)
+    args = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "a": torch.zeros((64, 48), dtype=torch.bfloat16),
+        "b": torch.zeros((64, 48), dtype=torch.bfloat16),
+        "A_log": torch.zeros((48,), dtype=torch.float32),
+        "dt_bias": torch.zeros((48,), dtype=torch.bfloat16),
+        "recurrent_state": pool.gdn[0].recurrent,
+        "cu_seqlens": torch.zeros((2,), dtype=torch.int32),
+        "initial_state_indices": torch.zeros((1,), dtype=torch.int64),
+        "final_state_indices": torch.zeros((1,), dtype=torch.int64),
+        "checkpoint_state_indices": torch.zeros((1,), dtype=torch.int64),
+        "checkpoint_offsets": torch.zeros((1,), dtype=torch.int32),
+        "num_seqs": torch.zeros((1,), dtype=torch.int32),
+        "num_tokens": torch.zeros((1,), dtype=torch.int32),
+        "output": torch.zeros((64, 48, 128), dtype=torch.bfloat16),
+    }
+    pool.backing[5:].fill_(0x5A)
+    inputs = RecurrentBenchmarkInputs(args, mode="prefill", arena=arena)
+    assert len(inputs.producers) == 2
+    inputs.reset()
+    inputs.producers[0]()
+    inputs.producers[1]()
+    for tensor in (
+        inputs.args["q"],
+        inputs.args["k"],
+        inputs.args["v"],
+        inputs.args["a"],
+        inputs.args["b"],
+    ):
+        assert torch.isfinite(tensor).all()
+        assert tensor.count_nonzero() > 0
+    assert pool.backing[5:].eq(0x5A).all()
+    with pytest.raises(ValueError, match="benchmark state pool cannot hold"):
+        small_arena = BenchmarkStateArena(
+            pool.gdn[0].recurrent, storage=pool.backing, backed_slots=2
+        )
+        RecurrentBenchmarkInputs(args, mode="prefill", arena=small_arena)
+
+    tokens, hidden, streams, lowrank = 4, 16, 4, 8
+    residual_width = streams * hidden
+    weight = torch.linspace(0.5, 1.5, residual_width, dtype=torch.float32)
+    hc_cases = {
+        "grouped_rmsnorm": (
+            (
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+                weight,
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+            ),
+            1,
+            (0,),
+        ),
+        "scaled_silu": (
+            (
+                torch.zeros((tokens, lowrank), dtype=torch.bfloat16),
+                torch.zeros((tokens, lowrank), dtype=torch.bfloat16),
+            ),
+            None,
+            (0,),
+        ),
+        "combine": (
+            (
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+                torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+                torch.zeros((tokens, 4), dtype=torch.bfloat16),
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+            ),
+            None,
+            (0, 1, 2),
+        ),
+        "combine_norm": (
+            (
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+                torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+                torch.zeros((tokens, 4), dtype=torch.bfloat16),
+                weight,
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+            ),
+            3,
+            (0, 1, 2),
+        ),
+    }
+    for operation, (arguments, weight_index, input_indices) in hc_cases.items():
+        fixture = _HyperconnectionBenchmarkInputs(operation, arguments)
+        fixture.produce()
+        for index in input_indices:
+            target = fixture.arguments[index]
+            assert torch.isfinite(target).all()
+            assert target.count_nonzero() > 0
+        if weight_index is not None:
+            assert fixture.arguments[weight_index] is arguments[weight_index]
+        for output in (
+            fixture.output if isinstance(fixture.output, tuple) else (fixture.output,)
+        ):
+            assert not output.count_nonzero()

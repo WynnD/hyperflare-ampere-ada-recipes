@@ -56,6 +56,7 @@ from hyperflare_ampere_ada_recipes.components.hyperconnection import (
     release_hyperconnection_session_state,
 )
 from hyperflare_ampere_ada_recipes.components.qsa_sm8x import QSASelectorScratch
+from hyperflare_ampere_ada_recipes.components.recurrent import register_benchmark_state
 
 from .attention import QSAState, RotaryTables
 from .checkpoint import CheckpointManifest, frontend_asset_path, inspect_qwen38_checkpoint
@@ -297,7 +298,7 @@ def prepare_model(
                 snapshots = layout.snapshot_capacity(cfg.snapshot_budget_bytes)
                 state_rows = snapshots + slots
                 state_maximum = torch.cuda.mem_get_info(device)[1] // layout.row_bytes
-                prep_state_rows = min(state_rows + 1, slots + 3)
+                prep_state_rows = min(state_rows + 1, max(slots + 3, 2 * slots + 2))
                 state = HybridStatePool.allocate(
                     state_rows + 1,
                     device,
@@ -364,6 +365,14 @@ def prepare_model(
                 tuning_replica=cfg.tuning_replica,
                 lock_gpu_clocks=cfg.lock_gpu_clocks,
             )
+            if state.gdn:
+                register_benchmark_state(
+                    session,
+                    next(iter(state.gdn.values())).recurrent,
+                    storage=state.backing,
+                    restore=state.reset_for_preparation,
+                    backed_slots=state.backed_slots,
+                )
             workspaces = ScratchArena(device)
             scratch = DecoderScratch.allocate(
                 max_tokens,
