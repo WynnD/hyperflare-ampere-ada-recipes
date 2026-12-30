@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Single-launch Ampere/Ada small-M (M <= 8) EXL3 MUL1 GEMV with fused H128 rotations.
+"""Single-launch Ampere/Ada small-M (M <= 16) EXL3 MUL1 GEMV with fused H128 rotations.
 
 Computes ``y = (H128(x * suh) @ W_trellis) @ H128 * svh`` in one kernel launch:
 - Fuses ``had_pre`` (``x * suh -> H128 -> FP16`` in double-buffered shared memory) per k128 chunk.
 - Streams 8 contiguous 16x16 trellis tiles (128 output columns) via 2-stage 16-byte coalesced
   ``cp.async.cg.shared.global``.
 - Uses native ``mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`` Tensor Cores (1 MMA per
-  16x16 tile covering all ``M in 1..8`` rows simultaneously).
+  16x16 tile for ``M in 1..8``, or 2 MMAs reusing the decoded trellis tile for ``M in 9..16``).
 - Uses cross-CTA split-K with deterministic ``atom.acq_rel.gpu.global.add`` last-CTA reduction
   in L2 when ``N // 128`` underfills the GPU's SMs, auto-resetting the counter for CUDA graphs.
 - Fuses ``had_post`` (128-point warp-shuffle WHT + ``* svh`` + BF16/FP16 vectorized 64-bit store)
@@ -68,7 +68,7 @@ from b12x.moe._shared.trellis_codebooks import (
 
 from .hadamard import _wht128_warp
 
-_MAX_SMALL_M_ROWS = 8
+_MAX_SMALL_M_ROWS = 16
 _MAX_SPLIT_K = 26
 _SM8X_MAX_SHARED_BYTES = 49_152
 _SMALL_M_SUPPORTED_CCS = ((8, 0), (8, 6), (8, 9))
@@ -373,7 +373,7 @@ def _funnel256(a: Uint32, b: Uint32, s2: Int32) -> Uint32:
 
 
 class TrellisMul1FusedSmallMKernel:
-    """Single-launch fused EXL3 MUL1 GEMV + inline H128 pre/post rotations for M <= 8."""
+    """Single-launch fused EXL3 MUL1 GEMV + inline H128 pre/post rotations for M <= 16."""
 
     def __init__(
         self,
@@ -388,7 +388,7 @@ class TrellisMul1FusedSmallMKernel:
         split_k: int = 1,
     ):
         if not (1 <= m_rows <= _MAX_SMALL_M_ROWS):
-            raise ValueError(f"m_rows must be in 1..8, got {m_rows}")
+            raise ValueError(f"m_rows must be in 1..{_MAX_SMALL_M_ROWS}, got {m_rows}")
         if size_k % 128 != 0 or size_n % 128 != 0:
             raise ValueError(
                 f"K and N must be multiples of 128, got K={size_k}, N={size_n}"
@@ -396,6 +396,7 @@ class TrellisMul1FusedSmallMKernel:
         if warps_k not in (2, 4, 8):
             raise ValueError(f"warps_k must be 2, 4, or 8, got {warps_k}")
         self.m_rows = int(m_rows)
+        self.m_groups = (self.m_rows + 7) // 8
         self.size_k = int(size_k)
         self.size_n = int(size_n)
         self.bits = _normalize_mul1_bits(bits)
@@ -523,6 +524,13 @@ class TrellisMul1FusedSmallMKernel:
             acc[jj, 1] = Float32(0.0)
             acc[jj, 2] = Float32(0.0)
             acc[jj, 3] = Float32(0.0)
+        if cutlass.const_expr(self.m_groups == 2):
+            acc1 = cute.make_rmem_tensor((8, 4), Float32)
+            for jj in cutlass.range_constexpr(8):
+                acc1[jj, 0] = Float32(0.0)
+                acc1[jj, 1] = Float32(0.0)
+                acc1[jj, 2] = Float32(0.0)
+                acc1[jj, 3] = Float32(0.0)
 
         c_base = (Int32(self.k128_chunks) * Int32(k_split)) // Int32(self.split_k)
         c_end = (Int32(self.k128_chunks) * (Int32(k_split) + Int32(1))) // Int32(
@@ -533,6 +541,7 @@ class TrellisMul1FusedSmallMKernel:
         k_tile_stride_bytes = Int64(self.n_tiles) * Int64(self.tile_u32) * Int64(4)
         n_block_byte_off = Int64(n_tile_base) * Int64(self.tile_u32) * Int64(4)
         x_valid = gid < Int32(self.m_rows)
+        x_valid1 = (gid + Int32(8)) < Int32(self.m_rows)
 
         if c_base < c_end:
             first_kt = c_base * Int32(8) + warp
@@ -604,6 +613,15 @@ class TrellisMul1FusedSmallMKernel:
                     x_s_off = (gid * Int32(64) + k_sub * Int32(8) + t4) * Int32(4)
                     a0 = ld_shared_u32(cur_x_base + x_s_off)
                     a1 = ld_shared_u32(cur_x_base + x_s_off + Int32(16))
+                if cutlass.const_expr(self.m_groups == 2):
+                    a0_1 = Uint32(0)
+                    a1_1 = Uint32(0)
+                    if x_valid1:
+                        x_s_off1 = (
+                            (gid + Int32(8)) * Int32(64) + k_sub * Int32(8) + t4
+                        ) * Int32(4)
+                        a0_1 = ld_shared_u32(cur_x_base + x_s_off1)
+                        a1_1 = ld_shared_u32(cur_x_base + x_s_off1 + Int32(16))
 
                 cur_smem_w = my_w_base + stage * stage_w_stride_bytes
                 for jj in cutlass.range_constexpr(8):
@@ -669,6 +687,23 @@ class TrellisMul1FusedSmallMKernel:
                     acc[jj, 1] = d1
                     acc[jj, 2] = d2
                     acc[jj, 3] = d3
+                    if cutlass.const_expr(self.m_groups == 2):
+                        e0, e1, e2, e3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                            acc1[jj, 0],
+                            acc1[jj, 1],
+                            acc1[jj, 2],
+                            acc1[jj, 3],
+                            o0,
+                            o2,
+                            o1,
+                            o3,
+                            a0_1,
+                            a1_1,
+                        )
+                        acc1[jj, 0] = e0
+                        acc1[jj, 1] = e1
+                        acc1[jj, 2] = e2
+                        acc1[jj, 3] = e3
 
                 stage = next_stage
 
@@ -696,6 +731,27 @@ class TrellisMul1FusedSmallMKernel:
                 st_shared_f32(
                     row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc[jj, 3]
                 )
+        if cutlass.const_expr(self.m_groups == 2):
+            m0_1 = m0 + Int32(8)
+            m1_1 = m1 + Int32(8)
+            if m0_1 < Int32(self.m_rows):
+                row_base = red_my_base + m0_1 * Int32(128 * 4)
+                for jj in cutlass.range_constexpr(8):
+                    st_shared_f32(
+                        row_base + (Int32(jj * 16) + gid) * Int32(4), acc1[jj, 0]
+                    )
+                    st_shared_f32(
+                        row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc1[jj, 2]
+                    )
+            if m1_1 < Int32(self.m_rows):
+                row_base = red_my_base + m1_1 * Int32(128 * 4)
+                for jj in cutlass.range_constexpr(8):
+                    st_shared_f32(
+                        row_base + (Int32(jj * 16) + gid) * Int32(4), acc1[jj, 1]
+                    )
+                    st_shared_f32(
+                        row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc1[jj, 3]
+                    )
 
         cute.arch.sync_threads()
 
@@ -1133,7 +1189,7 @@ class TrellisMul1PairedSmallMKernel:
         split_k: int = 1,
     ):
         if not (1 <= m_rows <= _MAX_SMALL_M_ROWS):
-            raise ValueError(f"m_rows must be in 1..8, got {m_rows}")
+            raise ValueError(f"m_rows must be in 1..{_MAX_SMALL_M_ROWS}, got {m_rows}")
         if (
             size_k <= 0
             or size_n_a <= 0
@@ -1150,6 +1206,7 @@ class TrellisMul1PairedSmallMKernel:
         if split_k < 1:
             raise ValueError(f"split_k must be >= 1, got {split_k}")
         self.m_rows = int(m_rows)
+        self.m_groups = (self.m_rows + 7) // 8
         self.size_k = int(size_k)
         self.size_n_a = int(size_n_a)
         self.size_n_b = int(size_n_b)
@@ -1305,6 +1362,13 @@ class TrellisMul1PairedSmallMKernel:
             acc[jj, 1] = Float32(0.0)
             acc[jj, 2] = Float32(0.0)
             acc[jj, 3] = Float32(0.0)
+        if cutlass.const_expr(self.m_groups == 2):
+            acc1 = cute.make_rmem_tensor((8, 4), Float32)
+            for jj in cutlass.range_constexpr(8):
+                acc1[jj, 0] = Float32(0.0)
+                acc1[jj, 1] = Float32(0.0)
+                acc1[jj, 2] = Float32(0.0)
+                acc1[jj, 3] = Float32(0.0)
 
         c_base = (Int32(self.k128_chunks) * Int32(k_split)) // Int32(self.split_k)
         c_end = (Int32(self.k128_chunks) * (Int32(k_split) + Int32(1))) // Int32(
@@ -1315,6 +1379,7 @@ class TrellisMul1PairedSmallMKernel:
         k_tile_stride_bytes = Int64(local_n_tiles) * Int64(self.tile_u32) * Int64(4)
         n_block_byte_off = Int64(n_tile_base) * Int64(self.tile_u32) * Int64(4)
         x_valid = gid < Int32(self.m_rows)
+        x_valid1 = (gid + Int32(8)) < Int32(self.m_rows)
 
         if c_base < c_end:
             first_kt = c_base * Int32(8) + warp
@@ -1386,6 +1451,15 @@ class TrellisMul1PairedSmallMKernel:
                     x_s_off = (gid * Int32(64) + k_sub * Int32(8) + t4) * Int32(4)
                     a0 = ld_shared_u32(cur_x_base + x_s_off)
                     a1 = ld_shared_u32(cur_x_base + x_s_off + Int32(16))
+                if cutlass.const_expr(self.m_groups == 2):
+                    a0_1 = Uint32(0)
+                    a1_1 = Uint32(0)
+                    if x_valid1:
+                        x_s_off1 = (
+                            (gid + Int32(8)) * Int32(64) + k_sub * Int32(8) + t4
+                        ) * Int32(4)
+                        a0_1 = ld_shared_u32(cur_x_base + x_s_off1)
+                        a1_1 = ld_shared_u32(cur_x_base + x_s_off1 + Int32(16))
 
                 cur_smem_w = my_w_base + stage * stage_w_stride_bytes
                 for jj in cutlass.range_constexpr(8):
@@ -1451,6 +1525,23 @@ class TrellisMul1PairedSmallMKernel:
                     acc[jj, 1] = d1
                     acc[jj, 2] = d2
                     acc[jj, 3] = d3
+                    if cutlass.const_expr(self.m_groups == 2):
+                        e0, e1, e2, e3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                            acc1[jj, 0],
+                            acc1[jj, 1],
+                            acc1[jj, 2],
+                            acc1[jj, 3],
+                            o0,
+                            o2,
+                            o1,
+                            o3,
+                            a0_1,
+                            a1_1,
+                        )
+                        acc1[jj, 0] = e0
+                        acc1[jj, 1] = e1
+                        acc1[jj, 2] = e2
+                        acc1[jj, 3] = e3
 
                 stage = next_stage
 
@@ -1477,6 +1568,27 @@ class TrellisMul1PairedSmallMKernel:
                 st_shared_f32(
                     row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc[jj, 3]
                 )
+        if cutlass.const_expr(self.m_groups == 2):
+            m0_1 = m0 + Int32(8)
+            m1_1 = m1 + Int32(8)
+            if m0_1 < Int32(self.m_rows):
+                row_base = red_my_base + m0_1 * Int32(128 * 4)
+                for jj in cutlass.range_constexpr(8):
+                    st_shared_f32(
+                        row_base + (Int32(jj * 16) + gid) * Int32(4), acc1[jj, 0]
+                    )
+                    st_shared_f32(
+                        row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc1[jj, 2]
+                    )
+            if m1_1 < Int32(self.m_rows):
+                row_base = red_my_base + m1_1 * Int32(128 * 4)
+                for jj in cutlass.range_constexpr(8):
+                    st_shared_f32(
+                        row_base + (Int32(jj * 16) + gid) * Int32(4), acc1[jj, 1]
+                    )
+                    st_shared_f32(
+                        row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc1[jj, 3]
+                    )
 
         cute.arch.sync_threads()
 
