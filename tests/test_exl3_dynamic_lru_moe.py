@@ -129,6 +129,105 @@ def test_offline_validate_dynamic_lru_config_contracts():
         )
 
 
+def test_validate_fill_tuning_params_rejects_invalid():
+    from hyperflare_ampere_ada_recipes.components.exl3_dynamic_lru_moe import (
+        _validate_fill_tuning_params,
+    )
+
+    with pytest.raises(ValueError, match="fill_blocks_per_expert"):
+        _validate_fill_tuning_params(
+            fill_blocks_per_expert=0,
+            fill_block_i64=1024,
+            fill_num_warps=4,
+            name="test",
+        )
+    with pytest.raises(ValueError, match="fill_block_i64"):
+        _validate_fill_tuning_params(
+            fill_blocks_per_expert=8,
+            fill_block_i64=300,
+            fill_num_warps=4,
+            name="test",
+        )
+    with pytest.raises(ValueError, match="fill_num_warps"):
+        _validate_fill_tuning_params(
+            fill_blocks_per_expert=8,
+            fill_block_i64=1024,
+            fill_num_warps=3,
+            name="test",
+        )
+    _validate_fill_tuning_params(
+        fill_blocks_per_expert=8,
+        fill_block_i64=1024,
+        fill_num_warps=4,
+        name="test",
+    )
+
+
+def test_prefill_pool_dtype_isolation_and_session_release():
+    import torch
+
+    from hyperflare_ampere_ada_recipes.components.exl3 import release_exl3_session_state
+    from hyperflare_ampere_ada_recipes.components.exl3_dynamic_lru_moe import (
+        _SESSION_STATES,
+        _get_prefill_pool,
+    )
+
+    class _Session:
+        pass
+
+    session = _Session()
+    device = torch.device("cuda", 0)
+    pool_i32_f32 = _get_prefill_pool(
+        session, device, None, ids_dtype=torch.int32, wts_dtype=torch.float32
+    )
+    pool_i32_f16 = _get_prefill_pool(
+        session, device, None, ids_dtype=torch.int32, wts_dtype=torch.float16
+    )
+    pool_i64_f32 = _get_prefill_pool(
+        session, device, None, ids_dtype=torch.int64, wts_dtype=torch.float32
+    )
+    assert len({id(pool_i32_f32), id(pool_i32_f16), id(pool_i64_f32)}) == 3
+    assert (
+        _get_prefill_pool(
+            session, device, None, ids_dtype=torch.int32, wts_dtype=torch.float32
+        )
+        is pool_i32_f32
+    )
+
+    pool = pool_i32_f32
+    pool.device = torch.device("cpu")
+    pool.reserve(
+        tk=24,
+        out_elems=64,
+        ids_dtype=torch.int32,
+        wts_dtype=torch.float32,
+        out_dtype=torch.bfloat16,
+        needs_split=True,
+    )
+    pool.ensure_allocated()
+    assert pool.host_ids is not None and pool.host_ids.device.type == "cpu"
+    assert pool.host_ids.dtype == torch.int32
+    assert pool.host_weights is not None and pool.host_weights.dtype == torch.float32
+    assert pool.vram_ids is not None and pool.vram_ids.device.type == "cpu"
+    assert pool.vram_weights is not None and pool.vram_weights.dtype == torch.float32
+    assert pool.valid_ids is not None and pool.valid_ids.dtype == torch.int32
+    assert torch.bfloat16 in pool._vram_out_by_dtype
+    assert pool._vram_out_by_dtype[torch.bfloat16].device.type == "cpu"
+
+    release_exl3_session_state(session)
+    assert session not in _SESSION_STATES
+    assert pool.host_ids is None
+    assert pool.host_weights is None
+    assert pool.vram_ids is None
+    assert pool.vram_weights is None
+    assert pool.valid_ids is None
+    assert pool.vram_out is None
+    assert pool._vram_out_by_dtype == {}
+    assert pool._max_tk == 0
+    assert pool._max_out_elems == 0
+    assert pool._needs_split is False
+
+
 def _assert_lru_bijection(lru_state, capacity: int, num_experts: int) -> None:
     e2s = lru_state.eid_to_slot.detach().cpu().tolist()
     s2e = lru_state.slot_to_eid.detach().cpu().tolist()
@@ -689,6 +788,250 @@ def test_sm8x_dynamic_lru_cold_start_reset_empty_prefill_and_decode():
         assert cos2 > 0.9999, f"warm split prefill cos={cos2}"
     finally:
         release_exl3_dynamic_lru_session_state(session)
+        release_exl3_session_state(session)
+        lru_w.close()
+
+
+def test_sm8x_dynamic_lru_split_prefill_rebinds_stale_pool_views():
+    torch = _require_sm8x_cuda()
+    from b12x.preparation import PreparationSession
+
+    from hyperflare_ampere_ada_recipes.components.exl3 import (
+        PreparedEXL3SwiGLURoutedExperts,
+        release_exl3_session_state,
+    )
+    from hyperflare_ampere_ada_recipes.components.exl3_dynamic_lru_moe import (
+        PreparedEXL3DynamicLRUSwiGLURoutedExperts,
+        build_dynamic_lru_swiglu_experts,
+    )
+
+    device = torch.device("cuda:0")
+    hidden, inter, num_experts, capacity, top_k, bits = 256, 128, 32, 16, 4, 2
+    cpu_t = _make_synthetic_cpu_experts(
+        torch, num_experts=num_experts, hidden=hidden, inter=inter, bits=bits, seed=901
+    )
+    ref_w = _make_vram_ref_weight(
+        torch, cpu_t, bits=bits, hidden=hidden, inter=inter, device=device
+    )
+    lru_w = build_dynamic_lru_swiglu_experts(
+        **cpu_t,
+        gate_bits=bits,
+        up_bits=bits,
+        down_bits=bits,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        capacity=capacity,
+        device=device,
+        use_mapped_host=True,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(902)
+    x32 = torch.randn((32, hidden), dtype=torch.bfloat16, generator=gen).to(device)
+    ids32 = torch.randint(0, num_experts, (32, top_k), dtype=torch.int32, generator=gen).to(device)
+    wts32 = torch.softmax(torch.randn((32, top_k), generator=gen), dim=-1).to(device)
+    x96 = torch.randn((96, hidden), dtype=torch.bfloat16, generator=gen).to(device)
+    ids96 = torch.randint(0, num_experts, (96, top_k), dtype=torch.int32, generator=gen).to(device)
+    wts96 = torch.softmax(torch.randn((96, top_k), generator=gen), dim=-1).to(device)
+    out_ref = torch.empty_like(x32)
+    out_small = torch.empty_like(x32)
+    out_standalone = torch.empty_like(x32)
+    out_large = torch.empty_like(x96)
+
+    session = PreparationSession()
+    standalone_session = PreparationSession()
+    try:
+        op_ref = PreparedEXL3SwiGLURoutedExperts(
+            x32, ref_w, ids32, wts32, out_ref, session=session, name="ref_split32"
+        )
+        op_small = PreparedEXL3DynamicLRUSwiGLURoutedExperts(
+            x32,
+            lru_w,
+            ids32,
+            wts32,
+            out_small,
+            session=session,
+            name="lru_split32",
+            prefill_mode="split",
+        )
+        op_large = PreparedEXL3DynamicLRUSwiGLURoutedExperts(
+            x96,
+            lru_w,
+            ids96,
+            wts96,
+            out_large,
+            session=session,
+            name="lru_split96",
+            prefill_mode="split",
+        )
+        assert op_small._views_stale()
+        op_ref._finalize()
+        op_small(x32, ids32, wts32, output=out_small)
+
+        op_standalone = PreparedEXL3DynamicLRUSwiGLURoutedExperts(
+            x32,
+            lru_w,
+            ids32,
+            wts32,
+            out_standalone,
+            session=standalone_session,
+            name="lru_split32_standalone",
+            prefill_mode="split",
+        )
+        op_standalone._finalize()
+        op_ref(x32, ids32, wts32, output=out_ref)
+        op_standalone(x32, ids32, wts32, output=out_standalone)
+        torch.cuda.synchronize(device)
+
+        max_diff = (out_small - out_standalone).abs().max().item()
+        assert max_diff == 0.0, f"stale pool view rebound output changed: max_diff={max_diff}"
+        cos = torch.nn.functional.cosine_similarity(
+            out_ref.float().reshape(-1), out_small.float().reshape(-1), dim=0
+        ).item()
+        ref_max_diff = (out_ref.float() - out_small.float()).abs().max().item()
+        assert cos > 0.9999, f"split prefill vs ref cos={cos}, max_diff={ref_max_diff}"
+        assert ref_max_diff <= 0.25, f"split prefill vs ref max_diff={ref_max_diff}"
+        assert op_large._prefill_pool is op_small._prefill_pool
+    finally:
+        release_exl3_session_state(session)
+        release_exl3_session_state(standalone_session)
+        lru_w.close()
+
+
+def test_sm8x_dynamic_lru_split_prefill_strided_dst():
+    torch = _require_sm8x_cuda()
+    from b12x.preparation import PreparationSession
+
+    from hyperflare_ampere_ada_recipes.components.exl3 import release_exl3_session_state
+    from hyperflare_ampere_ada_recipes.components.exl3_dynamic_lru_moe import (
+        PreparedEXL3DynamicLRUSwiGLURoutedExperts,
+        build_dynamic_lru_swiglu_experts,
+    )
+
+    device = torch.device("cuda:0")
+    hidden, inter, num_experts, capacity, top_k, bits, tokens = 256, 128, 32, 16, 4, 2, 32
+    cpu_t = _make_synthetic_cpu_experts(
+        torch, num_experts=num_experts, hidden=hidden, inter=inter, bits=bits, seed=911
+    )
+    lru_w = build_dynamic_lru_swiglu_experts(
+        **cpu_t,
+        gate_bits=bits,
+        up_bits=bits,
+        down_bits=bits,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        capacity=capacity,
+        device=device,
+        use_mapped_host=True,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(912)
+    x = torch.randn((tokens, hidden), dtype=torch.bfloat16, generator=gen).to(device)
+    ids = torch.randint(0, num_experts, (tokens, top_k), dtype=torch.int32, generator=gen).to(device)
+    wts = torch.softmax(torch.randn((tokens, top_k), generator=gen), dim=-1).to(device)
+    out_contig = torch.empty_like(x)
+
+    session = PreparationSession()
+    try:
+        op_lru = PreparedEXL3DynamicLRUSwiGLURoutedExperts(
+            x,
+            lru_w,
+            ids,
+            wts,
+            out_contig,
+            session=session,
+            name="lru_split_strided",
+            prefill_mode="split",
+        )
+        op_lru._finalize()
+        buf = torch.full((tokens, hidden * 2), float("nan"), dtype=torch.bfloat16, device=device)
+        dst = buf[:, ::2]
+        assert not dst.is_contiguous()
+
+        op_lru(x, ids, wts, output=out_contig)
+        op_lru(x, ids, wts, output=dst)
+        torch.cuda.synchronize(device)
+
+        max_diff = (out_contig - dst).abs().max().item()
+        assert max_diff == 0.0, f"strided dst split prefill max_diff={max_diff}"
+        assert torch.isnan(buf[:, 1::2]).all()
+    finally:
+        release_exl3_session_state(session)
+        lru_w.close()
+
+
+def test_sm8x_dynamic_lru_rejects_int64_and_noncontiguous_decode_ids():
+    torch = _require_sm8x_cuda()
+    from b12x.preparation import PreparationSession
+
+    from hyperflare_ampere_ada_recipes.components.exl3 import release_exl3_session_state
+    from hyperflare_ampere_ada_recipes.components.exl3_dynamic_lru_moe import (
+        PreparedEXL3DynamicLRUSwiGLURoutedExperts,
+        build_dynamic_lru_swiglu_experts,
+    )
+
+    device = torch.device("cuda:0")
+    hidden, inter, num_experts, capacity, top_k, bits, tokens = 256, 128, 32, 20, 4, 2, 4
+    cpu_t = _make_synthetic_cpu_experts(
+        torch, num_experts=num_experts, hidden=hidden, inter=inter, bits=bits, seed=921
+    )
+    lru_w = build_dynamic_lru_swiglu_experts(
+        **cpu_t,
+        gate_bits=bits,
+        up_bits=bits,
+        down_bits=bits,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        capacity=capacity,
+        device=device,
+        use_mapped_host=True,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(922)
+    x = torch.randn((tokens, hidden), dtype=torch.bfloat16, generator=gen).to(device)
+    ids = torch.randint(0, num_experts, (tokens, top_k), dtype=torch.int32, generator=gen).to(device)
+    wts = torch.softmax(torch.randn((tokens, top_k), generator=gen), dim=-1).to(device)
+    out = torch.empty_like(x)
+    ids_nc_base = torch.randint(
+        0, num_experts, (tokens, top_k * 2), dtype=torch.int32, generator=gen
+    ).to(device)
+    ids_nc = ids_nc_base[:, ::2]
+    assert not ids_nc.is_contiguous()
+
+    session = PreparationSession()
+    try:
+        with pytest.raises(ValueError, match="topk_ids must be int32"):
+            PreparedEXL3DynamicLRUSwiGLURoutedExperts(
+                x,
+                lru_w,
+                ids.to(torch.int64),
+                wts,
+                out,
+                session=session,
+                name="lru_i64",
+            )
+        with pytest.raises(ValueError, match="decode topk_ids must be contiguous"):
+            PreparedEXL3DynamicLRUSwiGLURoutedExperts(
+                x,
+                lru_w,
+                ids_nc,
+                wts,
+                out,
+                session=session,
+                name="lru_nc_init",
+            )
+        op = PreparedEXL3DynamicLRUSwiGLURoutedExperts(
+            x,
+            lru_w,
+            ids,
+            wts,
+            out,
+            session=session,
+            name="lru_decode_ok",
+        )
+        op._finalize()
+        with pytest.raises(ValueError, match="decode topk_ids must be contiguous"):
+            op(x, ids_nc, wts, output=out)
+    finally:
         release_exl3_session_state(session)
         lru_w.close()
 

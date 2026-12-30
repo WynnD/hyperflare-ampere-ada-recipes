@@ -929,6 +929,9 @@ def release_exl3_session_state(session: object | None) -> None:
     """Release all EXL3 scratch pools and helper references associated with ``session``."""
     if session is None:
         return
+    from .exl3_dynamic_lru_moe import release_exl3_dynamic_lru_session_state
+
+    release_exl3_dynamic_lru_session_state(session)
     try:
         state = _SESSION_STATES.pop(session, None)
     except TypeError:

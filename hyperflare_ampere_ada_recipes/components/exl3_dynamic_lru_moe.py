@@ -289,14 +289,30 @@ class _DynamicLRUPrefillPool:
         assert self._ids_dtype is not None and self._wts_dtype is not None and self._out_dtype is not None
         dtype = self._out_dtype if out_dtype is None else out_dtype
         with retained_storage_context():
-            if self.host_ids is None or self.host_ids.numel() < self._max_tk:
+            if (
+                self.host_ids is None
+                or self.host_ids.numel() < self._max_tk
+                or self.host_ids.dtype != self._ids_dtype
+                or self.host_weights is None
+                or self.host_weights.dtype != self._wts_dtype
+            ):
                 self.host_ids = torch.empty((self._max_tk,), dtype=self._ids_dtype, device=self.device)
                 self.host_weights = torch.empty((self._max_tk,), dtype=self._wts_dtype, device=self.device)
             if self._needs_split:
-                if self.vram_ids is None or self.vram_ids.numel() < self._max_tk:
+                if (
+                    self.vram_ids is None
+                    or self.vram_ids.numel() < self._max_tk
+                    or self.vram_ids.dtype != self._ids_dtype
+                    or self.vram_weights is None
+                    or self.vram_weights.dtype != self._wts_dtype
+                ):
                     self.vram_ids = torch.empty((self._max_tk,), dtype=self._ids_dtype, device=self.device)
                     self.vram_weights = torch.empty((self._max_tk,), dtype=self._wts_dtype, device=self.device)
-                if self.valid_ids is None or self.valid_ids.numel() < self._max_tk:
+                if (
+                    self.valid_ids is None
+                    or self.valid_ids.numel() < self._max_tk
+                    or self.valid_ids.dtype != self._ids_dtype
+                ):
                     self.valid_ids = torch.empty((self._max_tk,), dtype=self._ids_dtype, device=self.device)
                 if self._max_out_elems > 0:
                     v_out = self._vram_out_by_dtype.get(dtype)
@@ -325,6 +341,9 @@ class _DynamicLRUPrefillPool:
         self.valid_ids = None
         self.vram_out = None
         self._vram_out_by_dtype.clear()
+        self._max_tk = 0
+        self._max_out_elems = 0
+        self._needs_split = False
 
 
 class _DynamicLRUSessionState:
@@ -332,7 +351,9 @@ class _DynamicLRUSessionState:
 
     def __init__(self) -> None:
         self._workspaces: dict[int, Any] = {}
-        self._pools: dict[tuple[int, int], _DynamicLRUPrefillPool] = {}
+        self._pools: dict[
+            tuple[int, int, torch.dtype, torch.dtype], _DynamicLRUPrefillPool
+        ] = {}
         self._stage_pools: dict[tuple[int, int], _DynamicLRUPrefillStagePool] = {}
         self._decode_copy_streams: dict[int, torch.cuda.Stream] = {}
         self._decode_scratch: list[torch.Tensor] = []
@@ -346,12 +367,19 @@ class _DynamicLRUSessionState:
             self._decode_copy_streams[idx] = stream
         return stream
 
-    def pool(self, device: torch.device, workspace: Any) -> _DynamicLRUPrefillPool:
+    def pool(
+        self,
+        device: torch.device,
+        workspace: Any,
+        *,
+        ids_dtype: torch.dtype,
+        wts_dtype: torch.dtype,
+    ) -> _DynamicLRUPrefillPool:
         dev = _indexed_cuda_device(device)
         ws_key = 0 if workspace is None else id(workspace)
         if workspace is not None:
             self._workspaces[ws_key] = workspace
-        key = (int(dev.index), ws_key)
+        key = (int(dev.index), ws_key, ids_dtype, wts_dtype)
         pool = self._pools.get(key)
         if pool is None:
             pool = _DynamicLRUPrefillPool(dev)
@@ -425,16 +453,26 @@ def release_exl3_dynamic_lru_session_state(session: Any) -> None:
     """Release all session-owned Dynamic-LRU prefill pools and decode scratch tracking."""
     if session is None:
         return
-    state = _SESSION_STATES.pop(session, None)
+    try:
+        state = _SESSION_STATES.pop(session, None)
+    except TypeError:
+        return
     if state is not None:
         state.release()
 
 
-def _get_prefill_pool(session: Any, device: torch.device, workspace: Any) -> _DynamicLRUPrefillPool:
+def _get_prefill_pool(
+    session: Any,
+    device: torch.device,
+    workspace: Any,
+    *,
+    ids_dtype: torch.dtype,
+    wts_dtype: torch.dtype,
+) -> _DynamicLRUPrefillPool:
     state = _get_session_state(session)
     if state is None:
         return _DynamicLRUPrefillPool(_indexed_cuda_device(device))
-    return state.pool(device, workspace)
+    return state.pool(device, workspace, ids_dtype=ids_dtype, wts_dtype=wts_dtype)
 
 
 def _get_stage_pool(
@@ -681,6 +719,28 @@ def _validate_weight_pair(
         raise ValueError(
             f"{name}: stats must be int64[2], "
             f"got {lru_state.stats.dtype}{tuple(lru_state.stats.shape)}"
+        )
+
+
+def _validate_fill_tuning_params(
+    *,
+    fill_blocks_per_expert: int,
+    fill_block_i64: int,
+    fill_num_warps: int,
+    name: str,
+) -> None:
+    """Validate Dynamic-LRU decode PCIe fill launch parameters and fail closed."""
+    if fill_blocks_per_expert < 1:
+        raise ValueError(
+            f"{name}: fill_blocks_per_expert must be >= 1, got {fill_blocks_per_expert}"
+        )
+    if fill_block_i64 < 1 or (fill_block_i64 & (fill_block_i64 - 1)) != 0:
+        raise ValueError(
+            f"{name}: fill_block_i64 must be a positive power of two, got {fill_block_i64}"
+        )
+    if fill_num_warps < 1 or (fill_num_warps & (fill_num_warps - 1)) != 0:
+        raise ValueError(
+            f"{name}: fill_num_warps must be a positive power of two, got {fill_num_warps}"
         )
 
 
@@ -1514,11 +1574,31 @@ def _split_routes_vram_vs_stage_kernel(
     neg1 = tl.full((BLOCK,), -1, tl.int32)
     zero_w = tl.zeros((BLOCK,), dtype=w.dtype)
 
-    tl.store(VRAM_IDS + offs, tl.where(in_vram, slot, neg1), mask=mask)
-    tl.store(VRAM_WEIGHTS + offs, tl.where(in_vram, w, zero_w), mask=mask)
-    tl.store(STAGE_IDS + offs, tl.where(in_stage, stage_slot, neg1), mask=mask)
-    tl.store(STAGE_WEIGHTS + offs, tl.where(in_stage, w, zero_w), mask=mask)
-    tl.store(VALID_IDS + offs, tl.where(valid, eid, neg1), mask=mask)
+    tl.store(
+        VRAM_IDS + offs,
+        tl.where(in_vram, slot, neg1).to(VRAM_IDS.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        VRAM_WEIGHTS + offs,
+        tl.where(in_vram, w, zero_w).to(VRAM_WEIGHTS.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        STAGE_IDS + offs,
+        tl.where(in_stage, stage_slot, neg1).to(STAGE_IDS.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        STAGE_WEIGHTS + offs,
+        tl.where(in_stage, w, zero_w).to(STAGE_WEIGHTS.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        VALID_IDS + offs,
+        tl.where(valid, eid, neg1).to(VALID_IDS.dtype.element_ty),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -1561,11 +1641,31 @@ def _split_routes_vram_vs_host_kernel(
     neg1 = tl.full((BLOCK,), -1, tl.int32)
     zero_w = tl.zeros((BLOCK,), dtype=w.dtype)
 
-    tl.store(VRAM_IDS + offs, tl.where(in_vram, slot, neg1), mask=mask)
-    tl.store(VRAM_WEIGHTS + offs, tl.where(in_vram, w, zero_w), mask=mask)
-    tl.store(HOST_IDS + offs, tl.where(in_host, eid, neg1), mask=mask)
-    tl.store(HOST_WEIGHTS + offs, tl.where(in_host, w, zero_w), mask=mask)
-    tl.store(VALID_IDS + offs, tl.where(valid, eid, neg1), mask=mask)
+    tl.store(
+        VRAM_IDS + offs,
+        tl.where(in_vram, slot, neg1).to(VRAM_IDS.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        VRAM_WEIGHTS + offs,
+        tl.where(in_vram, w, zero_w).to(VRAM_WEIGHTS.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        HOST_IDS + offs,
+        tl.where(in_host, eid, neg1).to(HOST_IDS.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        HOST_WEIGHTS + offs,
+        tl.where(in_host, w, zero_w).to(HOST_WEIGHTS.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        VALID_IDS + offs,
+        tl.where(valid, eid, neg1).to(VALID_IDS.dtype.element_ty),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -1591,8 +1691,16 @@ def _mask_routes_valid_tokens_kernel(
     valid = mask & row_ok & (eid >= 0) & (eid < NUM_EXPERTS)
     neg1 = tl.full((BLOCK,), -1, tl.int32)
     zero_w = tl.zeros((BLOCK,), dtype=w.dtype)
-    tl.store(OUT_IDS + offs, tl.where(valid, eid, neg1), mask=mask)
-    tl.store(OUT_WEIGHTS + offs, tl.where(valid, w, zero_w), mask=mask)
+    tl.store(
+        OUT_IDS + offs,
+        tl.where(valid, eid, neg1).to(OUT_IDS.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        OUT_WEIGHTS + offs,
+        tl.where(valid, w, zero_w).to(OUT_WEIGHTS.dtype.element_ty),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -1661,6 +1769,8 @@ class PreparedEXL3DynamicLRUSwiGLURoutedExperts:
                 f"T={hidden.shape[0]}, got ids={tuple(topk_ids.shape)} "
                 f"weights={tuple(topk_weights.shape)}"
             )
+        if topk_ids.dtype != torch.int32:
+            raise ValueError(f"{name}: topk_ids must be int32, got {topk_ids.dtype}")
         if (
             output.device != hidden.device
             or topk_ids.device != hidden.device
@@ -1677,6 +1787,12 @@ class PreparedEXL3DynamicLRUSwiGLURoutedExperts:
                 f"{name}: prefill_mode='staged' requires capacity < num_experts "
                 f"(got capacity={weights.capacity}, num_experts={weights.num_experts})"
             )
+        _validate_fill_tuning_params(
+            fill_blocks_per_expert=fill_blocks_per_expert,
+            fill_block_i64=fill_block_i64,
+            fill_num_warps=fill_num_warps,
+            name=name,
+        )
 
         self.name = name
         self.device = hidden.device
@@ -1721,6 +1837,8 @@ class PreparedEXL3DynamicLRUSwiGLURoutedExperts:
         self._output_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
 
         self._is_decode_lru = self.tokens <= _MAX_SMALL_M_MOE_TOKENS
+        if self._is_decode_lru and not topk_ids.is_contiguous():
+            raise ValueError(f"{name}: decode topk_ids must be contiguous")
         if prefill_mode == "auto":
             self._prefill_mode: Literal["staged", "split", "host_direct"] = (
                 "staged" if self.capacity < self.num_experts else "split"
@@ -1922,7 +2040,13 @@ class PreparedEXL3DynamicLRUSwiGLURoutedExperts:
             return
 
         # Prefill path (T > 16): zero LRU thrash, session-shared scratch pool.
-        self._prefill_pool = _get_prefill_pool(session, self.device, workspace)
+        self._prefill_pool = _get_prefill_pool(
+            session,
+            self.device,
+            workspace,
+            ids_dtype=topk_ids.dtype,
+            wts_dtype=topk_weights.dtype,
+        )
         self._prefill_pool.reserve(
             tk=self.tk,
             out_elems=self.tokens * self.hidden_size,
@@ -2249,7 +2373,9 @@ class PreparedEXL3DynamicLRUSwiGLURoutedExperts:
         if self._views_stale():
             self._finalize()
 
-        ids_c = ids if ids.is_contiguous() else ids.contiguous()
+        if not ids.is_contiguous():
+            raise ValueError(f"{self.name}: decode topk_ids must be contiguous")
+        ids_c = ids
         if self._use_cute_lru:
             from .exl3_dynamic_lru_kernel import run_dynamic_lru_route_evict
 
@@ -2999,7 +3125,9 @@ class PreparedEXL3DynamicLRUSwiGLURoutedExperts:
 
         if self._is_decode_lru:
             assert self._vram_op is not None
-            ids_c = ids if ids.is_contiguous() else ids.contiguous()
+            if not ids.is_contiguous():
+                raise ValueError(f"{self.name}: decode topk_ids must be contiguous")
+            ids_c = ids
             if self._use_cute_lru:
                 from .exl3_dynamic_lru_kernel import run_dynamic_lru_route_evict
 
