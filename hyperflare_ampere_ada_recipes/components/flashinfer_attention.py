@@ -21,6 +21,7 @@ CUDA graphs with zero host synchronization or runtime allocation:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import math
 from typing import Sequence
 import weakref
@@ -682,10 +683,50 @@ class FlashInferFA2Workspace:
             tuple[int, int],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
+        self._wrapper_keys: dict[tuple, int] = {}
+        self._wrapper_slots: dict[int, tuple] = {}
+        self._pinned_int_mirror: torch.Tensor | None = None
 
     def scratch_tensors(self) -> tuple[torch.Tensor, ...]:
         csr = tuple(t for bufs in self._csr_cache.values() for t in bufs)
         return (self.float_buf, self.int_buf, *csr)
+
+    def wrapper_slot(self, kind: str, key: tuple) -> tuple[int, tuple]:
+        """Return the slot and identity of the next wrapper of ``kind`` with configuration ``key``.
+
+        The slot derives from the kind, the configuration, and how many
+        wrappers with the same kind and configuration this workspace has
+        already committed. It does not depend on a heap address, on wrappers
+        of other configurations, or on earlier workspaces, so a later
+        preparation with the same configuration reuses the same slots and its
+        compiled forwards. Call ``commit_wrapper_slot`` once the wrapper is
+        registered; a registration that fails leaves the count unchanged.
+        """
+        built = self._wrapper_keys.get((kind, key), 0)
+        identity = (kind, key, built)
+        digest = hashlib.blake2b(repr(identity).encode("utf-8"), digest_size=8).digest()
+        # A positive int64 that never equals zero.
+        slot = (int.from_bytes(digest, "big") >> 3) | (1 << 61)
+        prior = self._wrapper_slots.setdefault(slot, identity)
+        if prior != identity:
+            raise RuntimeError(f"FlashInfer FA2 wrapper slot collision for {identity!r}")
+        return slot, identity
+
+    def commit_wrapper_slot(self, identity: tuple) -> None:
+        """Count a wrapper whose slot was registered under ``identity``."""
+        kind, key, built = identity
+        self._wrapper_keys[(kind, key)] = built + 1
+
+    def pinned_int_mirror(self) -> torch.Tensor:
+        """Return one host mirror of the int workspace, pinned on CUDA, shared by every wrapper."""
+        if self._pinned_int_mirror is None:
+            self._pinned_int_mirror = torch.empty(
+                self.int_buf.shape,
+                dtype=self.int_buf.dtype,
+                device="cpu",
+                pin_memory=self.device.type == "cuda",
+            )
+        return self._pinned_int_mirror
 
     def csr_buffers(
         self,
@@ -709,8 +750,53 @@ class FlashInferFA2Workspace:
         return bufs
 
 
+# A compiled forward names its FA2 wrapper by an integer slot, never by ``id(wrapper)``.
+# Dynamo specializes this attribute into a static guard and bakes it into the traced graph
+# as the ``wrapper_id`` argument of the ``ampere_ada::flashinfer_fa2_*`` custom ops. Ignition
+# compiles each forward once and restores the saved artifact on other ranks and later
+# launches, so a heap address (which differs per rank and per process) fails the guard at
+# load. ``FlashInferFA2Workspace.wrapper_slot`` derives a slot from the wrapper kind and
+# configuration; each rank builds the same configurations and binds the same slot to its
+# own wrapper.
 _FLASHINFER_PAGED_WRAPPERS: dict[int, object] = {}
 _FLASHINFER_RAGGED_WRAPPERS: dict[int, object] = {}
+_FLASHINFER_PAGED_OWNERS: dict[int, weakref.ref] = {}
+_FLASHINFER_RAGGED_OWNERS: dict[int, weakref.ref] = {}
+
+
+def _register_wrapper(
+    registry: dict[int, object],
+    owners: dict[int, weakref.ref],
+    workspace: FlashInferFA2Workspace,
+    slot: int,
+    identity: tuple,
+    owner: object,
+    wrapper: object,
+) -> None:
+    """Bind ``slot`` to ``wrapper`` and count it under ``identity``.
+
+    A slot already bound by a live attention object of another workspace is
+    refused, so a compiled forward of that workspace keeps its own wrapper.
+    """
+    prior = owners.get(slot)
+    if prior is not None:
+        live = prior()
+        if live is not None and live is not owner:
+            raise RuntimeError(
+                f"two live FA2 attention objects bind wrapper slot {slot}"
+            )
+    registry[slot] = wrapper
+    owners[slot] = weakref.ref(owner)
+    workspace.commit_wrapper_slot(identity)
+
+
+def _release_wrapper(
+    registry: dict[int, object], owners: dict[int, weakref.ref], slot: int, wrapper: object
+) -> None:
+    """Forget ``slot`` unless a younger wrapper of the same configuration has taken it."""
+    if registry.get(slot) is wrapper:
+        del registry[slot]
+        del owners[slot]
 
 
 @torch.library.custom_op("ampere_ada::flashinfer_fa2_run", mutates_args=("output", "float_buf"))
@@ -876,7 +962,11 @@ class FlashInferFA2PagedAttention:
             paged_kv_last_page_len_buf=kv_last_len_buf,
             backend="fa2",
         )
-        self.wrapper._int_workspace_buffer = workspace.int_buf
+        # Share one int workspace across every wrapper. FlashInfer plans from a pinned
+        # host copy of that buffer, so rebind through its API and then point every
+        # wrapper at one shared host copy instead of keeping one per wrapper.
+        self.wrapper.reset_workspace_buffer(workspace.float_buf, workspace.int_buf)
+        self.wrapper._pin_memory_int_workspace_buffer = workspace.pinned_int_mirror()
 
         qo_h = torch.zeros(batch_size + 1, dtype=torch.int32)
         qo_h[1:] = max_tokens
@@ -884,6 +974,14 @@ class FlashInferFA2PagedAttention:
         kv_indptr_h = torch.arange(batch_size + 1, dtype=torch.int32) * dummy_pages
         kv_indices_h = torch.zeros(max(1, batch_size * dummy_pages), dtype=torch.int32)
         kv_last_h = torch.full((batch_size,), page_size, dtype=torch.int32)
+
+        self._int_buf = self.wrapper._int_workspace_buffer
+        self._float_buf = workspace.float_buf
+        self._check_workspace_capacity(
+            qo_h, kv_indptr_h, kv_indices_h, kv_last_h,
+            num_qo_heads=num_qo_heads, num_kv_heads=num_kv_heads, head_dim_qk=head_dim_qk,
+            head_dim_vo=head_dim_vo, page_size=page_size, causal=causal, window_left=window_left,
+        )
 
         self.wrapper.plan(
             qo_h,
@@ -921,8 +1019,6 @@ class FlashInferFA2PagedAttention:
             self.split_kv,
         ) = _unpack_plan_info(self.wrapper._plan_info)
 
-        self._int_buf = self.wrapper._int_workspace_buffer
-        self._float_buf = workspace.float_buf
         int_end = max(
             self.request_indices_offset + 4 * self.padded_batch_size,
             self.qo_tile_indices_offset + 4 * self.padded_batch_size,
@@ -933,18 +1029,63 @@ class FlashInferFA2PagedAttention:
             self.block_valid_mask_offset + self.padded_batch_size,
             (self.merge_indptr_offset + 4 * (self.total_num_rows + 1)) if self.split_kv else 0,
         )
-        if int_end > self._int_buf.numel():
+        if int_end > self._int_buf.nbytes:
             raise ValueError(
-                f"FlashInfer FA2 int workspace requires {int_end} bytes, got {self._int_buf.numel()}"
+                f"FlashInfer FA2 int workspace requires {int_end} bytes, got {self._int_buf.nbytes}"
             )
 
         q_warm = torch.zeros((max_tokens, num_qo_heads, head_dim_qk), dtype=q_dtype, device=self.device)
         o_warm = torch.zeros((max_tokens, num_qo_heads, head_dim_vo), dtype=q_dtype, device=self.device)
         self.wrapper.run(q_warm, (k_cache_sample, v_cache_sample), out=o_warm)
         torch.cuda.synchronize(self.device)
-        self._wrapper_id = id(self.wrapper)
-        _FLASHINFER_PAGED_WRAPPERS[self._wrapper_id] = self.wrapper
-        weakref.finalize(self, _FLASHINFER_PAGED_WRAPPERS.pop, self._wrapper_id, None)
+        self._wrapper_id, identity = workspace.wrapper_slot(
+            "paged",
+            (
+                self.num_qo_heads, self.num_kv_heads, self.head_dim_qk, self.head_dim_vo,
+                self.page_size, self.max_tokens, self.batch_size, self.max_pages,
+                self.config.q_dtype, self.config.kv_dtype, self.causal, self.window_left,
+                self.sm_scale, self.disable_split_kv,
+            ),
+        )
+        _register_wrapper(
+            _FLASHINFER_PAGED_WRAPPERS, _FLASHINFER_PAGED_OWNERS, workspace,
+            self._wrapper_id, identity, self, self.wrapper,
+        )
+        weakref.finalize(
+            self, _release_wrapper, _FLASHINFER_PAGED_WRAPPERS, _FLASHINFER_PAGED_OWNERS,
+            self._wrapper_id, self.wrapper,
+        )
+
+    def _check_workspace_capacity(self, qo_indptr, kv_indptr, kv_indices, kv_last_len, **geometry):
+        """Fail closed when the shared workspace is smaller than the pinned plan needs.
+
+        The CUDA-graph plan fixes the padded batch and row capacities, so a plan
+        computed for the same dummy batch bounds every replayed plan. A missing
+        or unsupported ``workspace_size`` API is rejected because the capacity
+        cannot be verified.
+        """
+        query = getattr(self.wrapper, "workspace_size", None)
+        if not callable(query):
+            raise ValueError(
+                "FlashInfer FA2 workspace_size is unavailable; cannot verify shared workspace capacity"
+            )
+        try:
+            float_bytes, int_bytes = query(
+                qo_indptr, kv_indptr, kv_indices, kv_last_len,
+                sm_scale=self.sm_scale, q_data_type=self.config.q_dtype,
+                kv_data_type=self.config.kv_dtype, o_data_type=self.config.q_dtype,
+                disable_split_kv=self.disable_split_kv, **geometry,
+            )
+        except NotImplementedError as error:
+            raise ValueError(
+                "FlashInfer FA2 workspace_size is unsupported for this plan; cannot verify "
+                "shared workspace capacity"
+            ) from error
+        if int_bytes > self._int_buf.nbytes or float_bytes > self._float_buf.nbytes:
+            raise ValueError(
+                f"FlashInfer FA2 plan needs {float_bytes} float and {int_bytes} int workspace bytes, "
+                f"got {self._float_buf.nbytes} and {self._int_buf.nbytes}"
+            )
 
     def plan_device(
         self,
@@ -1090,6 +1231,7 @@ class FlashInferFA2RaggedAttention:
         self.batch_size = cfg.batch_size
         self.causal = cfg.causal
         self.sm_scale = cfg.resolved_sm_scale
+        self.disable_split_kv = bool(disable_split_kv)
         self.device = workspace.device
 
         self.qo_indptr_buf = persistent_empty((batch_size + 1,), torch.int32, self.device)
@@ -1102,7 +1244,9 @@ class FlashInferFA2RaggedAttention:
             kv_indptr_buf=self.kv_indptr_buf,
             backend="fa2",
         )
-        self.wrapper._int_workspace_buffer = workspace.int_buf
+        # See the paged attention for the shared int workspace and host copy.
+        self.wrapper.reset_workspace_buffer(workspace.float_buf, workspace.int_buf)
+        self.wrapper._pin_memory_int_workspace_buffer = workspace.pinned_int_mirror()
 
         cu_h = torch.zeros(batch_size + 1, dtype=torch.int32)
         cu_h[1:] = max_tokens
@@ -1150,9 +1294,9 @@ class FlashInferFA2RaggedAttention:
             self.block_valid_mask_offset + self.padded_batch_size,
             (self.merge_indptr_offset + 4 * (self.total_num_rows + 1)) if self.split_kv else 0,
         )
-        if int_end > self._int_buf.numel():
+        if int_end > self._int_buf.nbytes:
             raise ValueError(
-                f"FlashInfer FA2 ragged int workspace requires {int_end} bytes, got {self._int_buf.numel()}"
+                f"FlashInfer FA2 ragged int workspace requires {int_end} bytes, got {self._int_buf.nbytes}"
             )
 
         q_warm = torch.zeros((max_tokens, num_qo_heads, head_dim), dtype=dtype, device=self.device)
@@ -1161,9 +1305,22 @@ class FlashInferFA2RaggedAttention:
         o_warm = torch.zeros((max_tokens, num_qo_heads, head_dim), dtype=dtype, device=self.device)
         self.wrapper.run(q_warm, k_warm, v_warm, out=o_warm)
         torch.cuda.synchronize(self.device)
-        self._wrapper_id = id(self.wrapper)
-        _FLASHINFER_RAGGED_WRAPPERS[self._wrapper_id] = self.wrapper
-        weakref.finalize(self, _FLASHINFER_RAGGED_WRAPPERS.pop, self._wrapper_id, None)
+        self._wrapper_id, identity = workspace.wrapper_slot(
+            "ragged",
+            (
+                self.num_qo_heads, self.num_kv_heads, self.head_dim, self.max_tokens,
+                self.batch_size, self.config.q_dtype, self.causal, self.sm_scale,
+                self.disable_split_kv,
+            ),
+        )
+        _register_wrapper(
+            _FLASHINFER_RAGGED_WRAPPERS, _FLASHINFER_RAGGED_OWNERS, workspace,
+            self._wrapper_id, identity, self, self.wrapper,
+        )
+        weakref.finalize(
+            self, _release_wrapper, _FLASHINFER_RAGGED_WRAPPERS, _FLASHINFER_RAGGED_OWNERS,
+            self._wrapper_id, self.wrapper,
+        )
 
     def scratch_tensors(self) -> tuple[torch.Tensor, ...]:
         return (self.qo_indptr_buf, self.kv_indptr_buf)
