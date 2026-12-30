@@ -42,7 +42,8 @@ binary with zero Python at runtime.
 | `muse_glimmer` | `muse-glimmer-1.5-30b-nvfp4` | TP=1 Muse-Glimmer-1.5-30B QAD NVFP4 (ModelOpt NVFP4, hybrid SWA-2048 + Global NoPE FlashInfer FA2, language-model only) | Implemented for SM80/SM86/SM89; live export and `flare run` qualification pending |
 | `mistral5` | `nemochonk-nano-95b-exl3` | TP=1 NemoChonk-Nano-95B EXL3 MUL1 1.66bpw QAD (mixed-rate MCKP routed experts, pinned host-mapped BF16 embeddings, optional 1-layer MTP-3 drafter, language-model only) | Qualified on SM86 (RTX 3090 24 GiB `ga102-tp1`: `ignition-ampere-ada export` + `flare run`); SM80 and SM89 qualification pending |
 | `mistral5` | `nemochonk-nano-95b-exl3-1.78bpw` | TP=1 NemoChonk-Nano-95B EXL3 MUL1 1.78bpw QAD (uniform routed experts, 4-bit EXL3 GPU embeddings, optional 1-layer MTP-3 drafter, language-model only) | Implemented for SM80/SM86/SM89; live export and `flare run` qualification pending |
-| `qwen3.8-flash` | `qwen3.8-flash-exl3` | TP=1 Qwen3.8-Flash-Next EXL3 MUL1 1.32bpw EidoCal QAD (`WynnD/Qwen3.8-Flash-Next-exl3-1.32bpw-v2-EidoCal-QAD`, 36 GDN + 12 QSA hybrid layers, 512 routed experts `top_k=10`, host-streamed 4-bit EXL3 PLE table, optional INT8 QSA KV, optional Dynamic-LRU or static host-cold expert offload, optional 1-layer MTP-5 drafter, language-model only) | Implemented for SM80/SM86/SM89 (SM86 CUDA parity and graph replay tests passing); live export and `flare run` qualification pending |
+| `qwen3.8-flash` | `qwen3.8-flash-exl3` | TP=1 Qwen3.8-Flash-Next EXL3 MUL1 1.32bpw EidoCal QAD (`WynnD/Qwen3.8-Flash-Next-exl3-1.32bpw-v2-EidoCal-QAD`, 36 GDN + 12 QSA hybrid layers, 512 routed experts `top_k=10`, host-streamed 4-bit EXL3 PLE table, optional INT8 QSA KV, optional Dynamic-LRU or static host-cold expert offload, optional 1-layer MTP-5 drafter, language-model only) | Qualified on SM86 (RTX 3090 24 GiB ga102-tp1: `ignition-ampere-ada export` + `flare run`); SM80 and SM89 qualification pending |
+| `qwen3.8-flash` | `qwen3.8-flash-exl3-2.00bpw` | TP=1 Qwen3.8-Flash-Next EXL3 MUL1 2.00bpw OPD+QAD (`WynnD/Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD`, uniform 2.00bpw routed experts, 6.0bpw dense/head, 36 GDN + 12 QSA hybrid layers, 512 routed experts `top_k=10`, host-streamed 4-bit EXL3 PLE table, optional INT8 QSA KV, Dynamic-LRU expert caching, optional 1-layer MTP-5 drafter, language-model only) | Qualified on SM86 (RTX 3090 24 GiB `ga102-tp1`: `ignition-ampere-ada export` + `flare run` with `--int8-kv --exl3-dynamic-lru-capacity 224`); SM80 and SM89 qualification pending |
 
 ## Repository layout
 
@@ -116,8 +117,11 @@ flare run CORE --kv-cache-extend 1M
 ### Exporting and serving Qwen3.8-Flash-Next EXL3 checkpoints
 
 The `qwen3.8-flash` recipe exports the registered `qwen3.8-flash-exl3` checkpoint
-(`WynnD/Qwen3.8-Flash-Next-exl3-1.32bpw-v2-EidoCal-QAD`) and accepts unregistered
-Qwen3.8-Flash-Next EXL3 MUL1 Hugging Face repository IDs or local directories.
+(`WynnD/Qwen3.8-Flash-Next-exl3-1.32bpw-v2-EidoCal-QAD`, 1.32bpw) and the
+registered `qwen3.8-flash-exl3-2.00bpw` checkpoint
+(`WynnD/Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD`, uniform 2.00bpw OPD+QAD),
+and accepts unregistered Qwen3.8-Flash-Next EXL3 MUL1 Hugging Face repository
+IDs or local directories.
 On 24 GiB GPUs, combine `--int8-kv` with either `--exl3-dynamic-lru-capacity`
 (GPU-native Dynamic-LRU expert pool with 2-ahead prefill staging) or
 `--exl3-host-cold-experts` (static zero-copy PCIe cold-expert mapping),
@@ -133,6 +137,12 @@ optionally seeded by `--exl3-expert-stats`:
 .venv/bin/ignition-ampere-ada export qwen3.8-flash-exl3 \
   --gpus 0 --prefill-chunk-size 512 --max-concurrency 2 \
   --int8-kv --exl3-host-cold-experts 128 --exl3-expert-stats expert_stats.safetensors
+
+# RTX 3090 24 GiB with uniform 2.00bpw OPD+QAD, INT8 QSA KV, and Dynamic-LRU (224/512 slots)
+.venv/bin/ignition-ampere-ada export qwen3.8-flash-exl3-2.00bpw \
+  --gpus 0 --prefill-chunk-size 2048 --max-concurrency 2 \
+  --int8-kv --exl3-dynamic-lru-capacity 224 \
+  --exl3-expert-stats expert_stats_v3_25m.safetensors
 ```
 
 Serve an exported Qwen3.8-Flash-Next core with native `flare`:

@@ -461,6 +461,40 @@ def test_offline_qwen38_dynamic_lru_high_bpw_planning_fit():
     assert adjusted_with_mtp - adjusted_no_mtp == ckpt_2bpw.draft_bytes
 
 
+def test_offline_qwen38_200bpw_checkpoint_registration_and_fit():
+    from ignition.planning import Gpu, fit
+
+    from hyperflare_ampere_ada_recipes.recipes.qwen38.recipe import RECIPE, Qwen38Parameters
+
+    ckpt_200 = next(
+        c for c in RECIPE.checkpoints if c.alias == "qwen3.8-flash-exl3-2.00bpw"
+    )
+    assert ckpt_200.repository == "WynnD/Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD"
+    assert ckpt_200.revision == "355a1fd31d75bc3ed3356256eefd2930baa10437"
+    assert (
+        ckpt_200.served_model_name
+        == "Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD"
+    )
+    assert ckpt_200.stored_bytes == 63_603_253_924
+    assert ckpt_200.device_bytes == 35_530_119_168
+    assert ckpt_200.mapped_host_bytes == 1_271_398_400
+    assert ckpt_200.draft_bytes == 662_826_496
+
+    rtx3090 = Gpu(0, "RTX 3090", "gpu-3090", 24 << 30, 23 << 30, (8, 6))
+    plan = fit(
+        RECIPE,
+        ckpt_200,
+        (rtx3090,),
+        parameters=Qwen38Parameters(
+            int8_kv=True,
+            exl3_dynamic_lru_capacity=224,
+            prefill_chunk=2048,
+            max_concurrency=2,
+        ),
+    )
+    assert plan.world_size == 1 and plan.pages > 0
+
+
 def test_offline_qwen38_contract_template_and_decoder_inputs():
     torch = pytest.importorskip("torch")
     from ignition.preparation.execution import GraphSignature

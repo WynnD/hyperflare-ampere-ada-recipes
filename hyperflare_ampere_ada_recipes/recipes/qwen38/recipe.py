@@ -70,6 +70,15 @@ _EXL3_132_DEVICE_BYTES = 24_819_181_568
 _EXL3_132_MAPPED_HOST_BYTES = 1_271_398_400
 _EXL3_132_DRAFT_BYTES = 662_826_496
 
+# Published community EXL3 MUL1 2.00bpw OPD+QAD checkpoint (uniform 2.00bpw routed experts, 6.0bpw dense/head).
+_EXL3_200_REPO = "WynnD/Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD"
+_EXL3_200_REVISION = "355a1fd31d75bc3ed3356256eefd2930baa10437"
+_EXL3_200_SERVED_NAME = "Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD"
+_EXL3_200_STORED_BYTES = 63_603_253_924
+_EXL3_200_DEVICE_BYTES = 35_530_119_168
+_EXL3_200_MAPPED_HOST_BYTES = 1_271_398_400
+_EXL3_200_DRAFT_BYTES = 662_826_496
+
 # Approximate resident non-routed device weights (5.0 bpw dense backbone + lm_head + BF16 norms/routers/HC/shared experts).
 _EXL3_NON_ROUTED_DEVICE_BYTES = 4_500_000_000
 
@@ -586,6 +595,19 @@ RECIPE = Recipe(
             ranks=_DEFAULT_RANKS,
             plain_ranks=_DEFAULT_PLAIN_RANKS,
             served_model_name=_EXL3_132_SERVED_NAME,
+        ),
+        Checkpoint(
+            alias="qwen3.8-flash-exl3-2.00bpw",
+            repository=_EXL3_200_REPO,
+            revision=_EXL3_200_REVISION,
+            architecture="Qwen4ExpForConditionalGeneration",
+            stored_bytes=_EXL3_200_STORED_BYTES,
+            device_bytes=_EXL3_200_DEVICE_BYTES,
+            mapped_host_bytes=_EXL3_200_MAPPED_HOST_BYTES,
+            draft_bytes=_EXL3_200_DRAFT_BYTES,
+            ranks=_DEFAULT_RANKS,
+            plain_ranks=_DEFAULT_PLAIN_RANKS,
+            served_model_name=_EXL3_200_SERVED_NAME,
         ),
     ),
     context=262_144,
