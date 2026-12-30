@@ -485,7 +485,7 @@ def test_is_small_m_gemv_eligible_contract():
     for cc in ((8, 0), (8, 6), (8, 9)):
         dev = SimpleNamespace(compute_capability=cc)
         for bits in (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6):
-            for m_rows in (1, 4, 8):
+            for m_rows in (1, 4, 8, 9, 12, 16):
                 for dtype in ("bfloat16", "float16"):
                     q = _make_query(
                         max_rows=m_rows, bits=bits, input_dtype=dtype, output_dtype=dtype
@@ -493,7 +493,7 @@ def test_is_small_m_gemv_eligible_contract():
                     assert is_small_m_gemv_eligible(q, dev) is True
 
     dev86 = SimpleNamespace(compute_capability=(8, 6))
-    for bad_m in (0, -1, 9, 16):
+    for bad_m in (0, -1, 17, 32):
         assert is_small_m_gemv_eligible(_make_query(max_rows=bad_m), dev86) is False
     for bad_cc in ((7, 5), (8, 7), (9, 0), (12, 0), None):
         assert is_small_m_gemv_eligible(_make_query(), SimpleNamespace(compute_capability=bad_cc)) is False
