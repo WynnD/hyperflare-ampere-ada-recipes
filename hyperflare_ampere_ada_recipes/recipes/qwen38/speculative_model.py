@@ -29,6 +29,26 @@ from .mtp import MTPScratch, PreparedMTP
 from .speculative_state import PreparedVerificationState
 
 
+def slice_draft_probabilities(
+    backing: torch.Tensor,
+    batch: int,
+    effective_width: int,
+) -> torch.Tensor:
+    """Return a contiguous ``(batch, max(1, effective_width - 1), vocab)`` view into ``backing``."""
+    if backing.ndim != 3:
+        raise ValueError(f"draft probability backing must be 3D, got shape {tuple(backing.shape)}")
+    if not backing.is_contiguous():
+        raise ValueError("draft probability backing must be contiguous")
+    cols = max(1, int(effective_width) - 1)
+    vocab = int(backing.shape[2])
+    elems = int(batch) * cols * vocab
+    if int(batch) <= 0 or elems > backing.numel():
+        raise ValueError(
+            f"requested draft probabilities {(int(batch), cols, vocab)} exceed backing {tuple(backing.shape)}"
+        )
+    return backing.reshape(-1)[:elems].view(int(batch), cols, vocab)
+
+
 class SpeculativePreparation:
     """Shared persistent owners for all TP=1 speculative graph capacities."""
 
@@ -302,7 +322,9 @@ class PreparedSpeculativeRound:
         self.previous_rope = torch.zeros((batch, 3), dtype=torch.int64, device=device)
         self.rope_delta = torch.zeros((batch,), dtype=torch.int64, device=device)
         self.drafts = torch.zeros((batch, max(1, self.effective_width - 1)), dtype=torch.int64, device=device)
-        self.draft_probabilities = owner.draft_probabilities[:batch, : max(1, self.effective_width - 1)]
+        self.draft_probabilities = slice_draft_probabilities(
+            owner.draft_probabilities, batch, self.effective_width
+        )
         self.draft_valid = torch.zeros((batch, max(1, self.effective_width - 1)), dtype=torch.bool, device=device)
         self.rows = torch.arange(batch, device=device)
         self.columns = torch.arange(self.effective_width, device=device)
@@ -582,4 +604,5 @@ __all__ = [
     "PreparedPrefillAbsorption",
     "PreparedSpeculativeRound",
     "SpeculativePreparation",
+    "slice_draft_probabilities",
 ]

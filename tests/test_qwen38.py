@@ -646,3 +646,35 @@ def test_offline_qwen38_declared_views_includes_gdn_ple_and_hc_gain():
     ptrs = {t.data_ptr() for _, _, t, _, _ in declared_views(declared)}
     for required in (gain, gdn_conv, gdn_a_log, gdn_dt, gdn_norm, ple_conv, ple_nk, ple_nq, ple_nc):
         assert required.data_ptr() in ptrs
+
+
+def test_offline_qwen38_slice_draft_probabilities_contiguous():
+    torch = pytest.importorskip("torch")
+    from ignition.components.capacity import parallel_speculative_shapes
+
+    from hyperflare_ampere_ada_recipes.recipes.qwen38.speculative_model import (
+        slice_draft_probabilities,
+    )
+
+    backing = torch.zeros((4, 7, 256), dtype=torch.float32)
+    backing_ptr = backing.untyped_storage().data_ptr()
+
+    cases = [(1, 1), (2, 1), (1, 2), (1, 4), (1, 6), (2, 4), (2, 6)]
+    cases.extend(
+        (b, min(w, packed))
+        for b, w, packed in parallel_speculative_shapes(2, (1, 6), 64, 8)
+    )
+
+    for b, ew in cases:
+        view = slice_draft_probabilities(backing, b, ew)
+        assert view.shape == (b, max(1, ew - 1), 256)
+        assert view.is_contiguous()
+        assert view.untyped_storage().data_ptr() == backing_ptr
+        verify_slice = view[:, : ew - 1]
+        assert verify_slice.shape == (b, ew - 1, 256)
+        assert verify_slice.is_contiguous()
+
+    with pytest.raises(ValueError):
+        slice_draft_probabilities(backing, 8, 6)
+    with pytest.raises(ValueError):
+        slice_draft_probabilities(backing.transpose(0, 1), 1, 2)
