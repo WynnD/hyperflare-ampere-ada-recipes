@@ -132,16 +132,18 @@ def test_short_conv_invalid_benchmark(monkeypatch, tokens, slots, reason):
     assert (state == 0.25).all()
 
 
-@pytest.mark.parametrize("mode,tokens,sequences,speculative", [
-    ("prefill", 256, 1, 3),
-    ("decode", 2, 2, 0),
-    ("decode", 2, 2, 3),
-    ("decode", 8, 2, 3),
+@pytest.mark.parametrize("mode,tokens,sequences,speculative,effort,source", [
+    ("prefill", 256, 1, 3, "default", "tuned"),
+    ("decode", 2, 2, 0, "default", "tuned"),
+    ("decode", 2, 2, 3, "default", "fixed"),
+    ("decode", 8, 2, 3, "default", "fixed"),
+    ("decode", 8, 2, 3, "audit", "tuned"),
 ])
-def test_short_conv_selection_cuda(tmp_path, mode, tokens, sequences, speculative):
+def test_short_conv_selection_cuda(tmp_path, mode, tokens, sequences, speculative, effort, source):
     if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
         pytest.skip("set FLARE_RUN_CUDA_TESTS=1 for GDP short convolution selection and replay")
     import torch
+    from b12x.preparation import autotune_effort
     from b12x.sequence import short_conv
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
@@ -152,12 +154,14 @@ def test_short_conv_selection_cuda(tmp_path, mode, tokens, sequences, speculativ
     if not torch.cuda.is_available() or not is_ampere_or_ada(torch.cuda.get_device_capability(device)):
         pytest.skip("requires SM80/SM86/SM89")
     name = f"{mode}{tokens}.block0.gdp.short_conv"
-    plan, args, state = _case(device, mode, tokens, sequences, speculative, channels=16896)
+    # The plan captures the candidate search space when the query is constructed.
+    with autotune_effort(effort):
+        plan, args, state = _case(device, mode, tokens, sequences, speculative, channels=16896)
     arena = ScratchArena(device, overlap=False)
     selected = []
     with RecordedPreparationSession(
         device=device, checkpoint="test", workload_schema="short_conv", numerical_policy="default",
-        compile_workers=2,
+        compile_workers=2, autotune_effort=effort,
     ) as session:
         session.cache_dir = tmp_path
         session.register_scratch(arena)
@@ -165,8 +169,11 @@ def test_short_conv_selection_cuda(tmp_path, mode, tokens, sequences, speculativ
             plan, args, session=session, name=name, workspace=arena, set_binding=selected.append,
         )
         report = session.tune()
-        if mode == "prefill" or speculative == 0:
-            assert report["benchmarked_candidates"] > 1 and plan.selection.source == "tuned"
+        assert plan.selection.source == source
+        if source == "fixed":
+            assert report["benchmarked_candidates"] == 0
+        else:
+            assert report["benchmarked_candidates"] > 1
         binding, = selected
         assert binding.scratch.data_ptr() == arena.tensor.data_ptr()
         assert all(getattr(binding, key) is value for key, value in args.items())
